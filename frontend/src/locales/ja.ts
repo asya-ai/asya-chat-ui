@@ -225,6 +225,7 @@ export const ja = {
   chat_thought_for_activity: "思考時間 {time}（{activity}）",
   chat_generating_image: "画像を生成中",
   chat_create_image: "画像を作成",
+  chat_send_failed: "送信できませんでした。",
   chat_generation_failed: "生成に失敗しました。再試行してください。",
   chat_generation_cancelled: "生成をキャンセルしました。",
   chat_usage_limit_exceeded: "チャット利用上限を超えました",

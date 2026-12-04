@@ -728,7 +728,8 @@ def list_sources(
             AgentSource.agent_id == agent_id,
             AgentSource.kind != AgentSourceKind.chat,
         )
-        .order_by(AgentSource.updated_at.desc())
+        # Stable order: status/sync updates must not reshuffle the list in the UI.
+        .order_by(AgentSource.created_at.desc(), AgentSource.id)
     ).all()
     return [_to_source_read(item) for item in items]
 

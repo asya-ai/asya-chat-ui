@@ -31,6 +31,8 @@ import {
 import { CSS } from "@dnd-kit/utilities"
 import {
   ArrowLeft,
+  ChevronDown,
+  ChevronRight,
   GripVertical,
   Link2,
   Loader2,
@@ -389,6 +391,7 @@ export const ChatSidebar = ({
   const [sourceBusy, setSourceBusy] = useState(false)
   const [projectFilesDragActive, setProjectFilesDragActive] = useState(false)
   const [deletingSourceId, setDeletingSourceId] = useState<string | null>(null)
+  const [collapsedSourceIds, setCollapsedSourceIds] = useState<Set<string>>(() => new Set())
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   const instrNameRef = useRef<HTMLInputElement | null>(null)
   const instrDescriptionRef = useRef<HTMLInputElement | null>(null)
@@ -450,23 +453,22 @@ export const ChatSidebar = ({
     onPromptCountChange?.(prompts.length)
   }, [prompts.length, onPromptCountChange])
 
-  const loadSources = useCallback(async (agentId: string, options?: { silent?: boolean }) => {
-    if (!options?.silent) setSourcesLoading(true)
+  // `initial` shows the loading state; every other reload updates cards in place.
+  const loadSources = useCallback(async (agentId: string, options?: { initial?: boolean }) => {
+    if (options?.initial) setSourcesLoading(true)
     try {
       setSources(await agentApi.listSources(agentId))
     } catch {
-      if (!options?.silent) setSources([])
+      if (options?.initial) setSources([])
     } finally {
-      if (!options?.silent) setSourcesLoading(false)
+      if (options?.initial) setSourcesLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    if (!focusedAgentId) {
-      setSources([])
-      return
-    }
-    void loadSources(focusedAgentId)
+    setSources([])
+    if (!focusedAgentId) return
+    void loadSources(focusedAgentId, { initial: true })
   }, [focusedAgentId, loadSources])
 
   const hasPendingSources = useMemo(
@@ -477,7 +479,7 @@ export const ChatSidebar = ({
   useEffect(() => {
     if (!focusedAgentId || !hasPendingSources) return
     const interval = window.setInterval(() => {
-      void loadSources(focusedAgentId, { silent: true })
+      void loadSources(focusedAgentId)
     }, 3000)
     return () => window.clearInterval(interval)
   }, [focusedAgentId, hasPendingSources, loadSources])
@@ -1658,6 +1660,15 @@ export const ChatSidebar = ({
                               const renderSource = (source: AgentSource, nested = false) => {
                                 const children = childrenByParent.get(source.id) ?? []
                                 const index = staggerIndex++
+                                const collapsible = children.length > 0
+                                const collapsed = collapsible && collapsedSourceIds.has(source.id)
+                                const toggleCollapsed = () =>
+                                  setCollapsedSourceIds((prev) => {
+                                    const next = new Set(prev)
+                                    if (next.has(source.id)) next.delete(source.id)
+                                    else next.add(source.id)
+                                    return next
+                                  })
                                 const isCloud = source.kind === "cloud"
                                 const providerLabel =
                                   source.cloud_provider === "google_drive"
@@ -1675,9 +1686,30 @@ export const ChatSidebar = ({
                                       style={staggerStyle(index)}
                                     >
                                       <div className="flex justify-between items-center gap-2">
-                                        <p className="min-w-0 font-medium text-sm truncate">
-                                          {source.title || source.file_name || source.url || "—"}
-                                        </p>
+                                        {collapsible ? (
+                                          <button
+                                            type="button"
+                                            className="flex items-center gap-1 min-w-0 text-left"
+                                            aria-expanded={!collapsed}
+                                            onClick={toggleCollapsed}
+                                          >
+                                            {collapsed ? (
+                                              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                                            ) : (
+                                              <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                                            )}
+                                            <span className="min-w-0 font-medium text-sm truncate">
+                                              {source.title || source.file_name || source.url || "—"}
+                                            </span>
+                                            <span className="text-muted-foreground text-xs shrink-0">
+                                              ({children.length})
+                                            </span>
+                                          </button>
+                                        ) : (
+                                          <p className="min-w-0 font-medium text-sm truncate">
+                                            {source.title || source.file_name || source.url || "—"}
+                                          </p>
+                                        )}
                                         <div className="flex items-center gap-1 shrink-0">
                                           {providerLabel ? (
                                             <span className="bg-secondary px-1.5 py-0.5 rounded-full font-medium text-xs">
@@ -1743,7 +1775,7 @@ export const ChatSidebar = ({
                                         {source.summary || source.url || source.error_message || ""}
                                       </p>
                                     </div>
-                                    {children.map((child) => renderSource(child, true))}
+                                    {collapsed ? null : children.map((child) => renderSource(child, true))}
                                   </div>
                                 )
                               }

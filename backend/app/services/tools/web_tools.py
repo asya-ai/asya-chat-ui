@@ -149,6 +149,51 @@ def _locale_to_region(locale: str | None) -> str | None:
 
 
 async def _perplexity_search_one(item: str, limit: int) -> dict:
+    if (settings.perplexity_search_mode or "search").strip().lower() != "sonar":
+        return await _perplexity_raw_search_one(item, limit)
+    return await _perplexity_sonar_search_one(item, limit)
+
+
+async def _perplexity_raw_search_one(item: str, limit: int) -> dict:
+    """Perplexity Search API: ranked results with page snippets, no LLM step."""
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        response = await client.post(
+            "https://api.perplexity.ai/search",
+            headers={
+                "Authorization": f"Bearer {settings.perplexity_api_key}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "query": item,
+                "max_results": max(1, min(limit, 20)),
+                "max_tokens_per_page": max(
+                    128, int(settings.perplexity_search_tokens_per_page or 1024)
+                ),
+            },
+        )
+        response.raise_for_status()
+        data = response.json()
+    results = []
+    for row in data.get("results") or []:
+        if not isinstance(row, dict) or not row.get("url"):
+            continue
+        entry = {
+            "title": row.get("title"),
+            "url": row.get("url"),
+            "snippet": row.get("snippet"),
+        }
+        published = row.get("date") or row.get("last_updated")
+        if published:
+            entry["date"] = published
+        results.append(entry)
+    return {
+        "query": item,
+        "sources": [entry["url"] for entry in results],
+        "results": results[:limit],
+    }
+
+
+async def _perplexity_sonar_search_one(item: str, limit: int) -> dict:
     async with httpx.AsyncClient(timeout=60.0) as client:
         response = await client.post(
             "https://api.perplexity.ai/chat/completions",
@@ -225,17 +270,9 @@ async def web_search(context: WebToolContext, *, query: str | None = None, queri
     perplexity_available = bool(settings.perplexity_api_key)
     region = _locale_to_region(context.locale)
 
-    if perplexity_available:
-        try:
-            probe = await _perplexity_search_one(query_list[0], limit)
-            perplexity_ok = True
-        except Exception as exc:
-            logger.warning("Perplexity probe failed, using DDGS for all queries: %s", exc)
-            probe = None
-            perplexity_ok = False
-    else:
-        probe = None
-        perplexity_ok = False
+    # All queries in parallel: the old "probe first query, then the rest" ran a
+    # full sonar call serially before the batch. _search_one falls back per query.
+    perplexity_ok = perplexity_available
 
     async def _search_one(item: str) -> dict:
         if perplexity_ok:
@@ -251,10 +288,7 @@ async def web_search(context: WebToolContext, *, query: str | None = None, queri
         len(query_list),
         "perplexity" if perplexity_ok else "ddgs",
     )
-    remaining = query_list[1:] if probe is not None else query_list
-    batches = await _run_parallel(remaining, parallel_limit, _search_one)
-    if probe is not None:
-        batches = [probe] + batches
+    batches = await _run_parallel(query_list, parallel_limit, _search_one)
     logger.info(
         "web_search done org_id=%s results=%s",
         context.org_id,

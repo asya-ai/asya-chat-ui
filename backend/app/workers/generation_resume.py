@@ -23,6 +23,13 @@ def _requeue_interrupted_generations(**_kwargs: object) -> None:
     except Exception:
         logger.exception("Failed to requeue interrupted generation tasks on boot")
         return
+    finally:
+        # This runs in the main process, which keeps forking children (and
+        # re-forks every max_tasks_per_child). Close our connection so none
+        # is left in the pool for children to inherit.
+        from app.db.session import engine
+
+        engine.dispose()
     requeued = int(result.get("requeued") or 0)
     if requeued:
         logger.info("worker_ready requeued interrupted generations count=%s", requeued)

@@ -26,6 +26,22 @@ logger = logging.getLogger(__name__)
 WEB_SCRAPE_ANSWER_MARKDOWN_LIMIT = 12000
 
 
+def _tool_names_in_history(messages: list[dict]) -> list[str]:
+    names: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        for call in message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            name = call.get("name") or (call.get("function") or {}).get("name")
+            if isinstance(name, str) and name:
+                names.append(name)
+        if message.get("role") == "tool" and isinstance(message.get("name"), str):
+            names.append(message["name"])
+    return names
+
+
 def _merge_stream_tool_call_deltas(
     pending: dict[int, dict[str, str]],
     tool_call_deltas: list[dict[str, Any]] | None,
@@ -322,6 +338,8 @@ async def run_agentic_loop_langchain(
     on_step_checkpoint: Any | None = None,
 ) -> tuple[str, list[dict], list[dict], list[dict], ChatUsage | None]:
     executor = LangChainToolExecutor(tool_registry)
+    # Tools already used earlier in this chat must stay declared for the model.
+    tool_registry.activate(_tool_names_in_history(messages))
     tool_specs = executor.list_specs()
     # Reuse the registry's pending list so mid-loop tools (e.g. extract_pdf)
     # can see attachments produced by earlier tools (e.g. download_attachments).
@@ -592,6 +610,8 @@ async def run_agentic_loop_langchain(
         )
 
     for step in range(resume_from_step, max_steps):
+        # tool_search may have activated deferred tools during the previous step.
+        tool_specs = executor.list_specs()
         await _emit_activity(f"Step {step + 1}/{max_steps}", "start")
         thinking_label = "Thinking"
         await _emit_activity(thinking_label, "start")

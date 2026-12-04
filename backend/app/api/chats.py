@@ -5,6 +5,7 @@ import logging
 import re
 import secrets
 from io import BytesIO
+from collections.abc import AsyncIterator
 from typing import Any, Iterable, Literal
 from urllib.parse import quote, urlparse
 from uuid import UUID, uuid4
@@ -164,7 +165,10 @@ from app.services.marp_export import (
     prepare_presentation_markdown,
 )
 from app.services.mcp import register_mcp_tools
-from app.services.generation_event_bus import iter_generation_notifications
+from app.services.generation_event_bus import (
+    SUBSCRIBE_TIMEOUT_SECONDS,
+    GenerationSubscription,
+)
 from app.services.model_pricing import estimate_token_cost_usd
 from app.services.feature_events import persist_feature_events
 from app.services.tool_usage import persist_tool_model_usage_events
@@ -2674,157 +2678,160 @@ def _task_is_terminal(session: Session, task_id: UUID) -> bool:
     )
 
 
+_TERMINAL_EVENT_TYPES = {"done", "error"}
+# After the task row is terminal, how long to wait for its done/error event
+# before synthesizing one from the DB (the worker commits status first).
+_TERMINAL_EVENT_GRACE_SECONDS = 3.0
+
+
+def _load_events_and_terminal(
+    task_id: UUID, after_sequence: int
+) -> tuple[list[ChatGenerationEvent], bool]:
+    with Session(engine, expire_on_commit=False) as stream_session:
+        events = _fetch_generation_events_after(stream_session, task_id, after_sequence)
+        return list(events), _task_is_terminal(stream_session, task_id)
+
+
+def _synthesized_terminal_payload(task_id: UUID) -> dict:
+    with Session(engine) as stream_session:
+        task = stream_session.get(ChatGenerationTask, task_id)
+        message = (
+            stream_session.get(ChatMessage, task.assistant_message_id)
+            if task and task.assistant_message_id
+            else None
+        )
+        if task is not None and task.status == GenerationStatus.failed:
+            return {
+                "error": task.error or "Generation failed",
+                "task_id": str(task_id),
+            }
+        return {
+            "done": True,
+            "message_id": str(message.id) if message else None,
+            "content": (message.content if message else "") or "",
+            "sources": (message.sources if message else None) or [],
+            "task_id": str(task_id),
+        }
+
+
+async def _iter_task_event_payloads(
+    task_id: UUID, *, after_sequence: int = 0
+) -> AsyncIterator[dict]:
+    """Yield client payloads for a generation task until its terminal event.
+
+    Subscribes to Redis before reading the DB backlog (no lost window), runs DB
+    reads off the event loop, and never ends on "task row terminal" alone: the
+    done/error event is awaited briefly and synthesized if it never shows up,
+    so the client always leaves the streaming state.
+    """
+    last_sequence = after_sequence
+    saw_terminal = False
+
+    async def _drain_db() -> tuple[list[dict], bool]:
+        nonlocal last_sequence, saw_terminal
+        events, task_terminal = await anyio.to_thread.run_sync(
+            _load_events_and_terminal, task_id, last_sequence
+        )
+        payloads: list[dict] = []
+        for event in events:
+            last_sequence = event.sequence
+            if event.event_type in _TERMINAL_EVENT_TYPES:
+                saw_terminal = True
+            payloads.append(_event_payload_from_record(event))
+        return payloads, task_terminal
+
+    async def _finish_terminal() -> AsyncIterator[dict]:
+        loop_deadline = anyio.current_time() + _TERMINAL_EVENT_GRACE_SECONDS
+        while not saw_terminal and anyio.current_time() < loop_deadline:
+            await anyio.sleep(0.25)
+            payloads, _ = await _drain_db()
+            for payload in payloads:
+                yield payload
+        if not saw_terminal:
+            logging.getLogger(__name__).warning(
+                "Task %s terminal without done/error event; synthesizing", task_id
+            )
+            yield await anyio.to_thread.run_sync(_synthesized_terminal_payload, task_id)
+
+    subscription: GenerationSubscription | None = GenerationSubscription(task_id)
+    try:
+        await subscription.__aenter__()
+    except Exception:
+        logging.getLogger(__name__).debug(
+            "Generation pub/sub unavailable; DB polling task=%s", task_id, exc_info=True
+        )
+        subscription = None
+
+    try:
+        payloads, task_terminal = await _drain_db()
+        for payload in payloads:
+            yield payload
+        if saw_terminal:
+            return
+        if task_terminal:
+            async for payload in _finish_terminal():
+                yield payload
+            return
+
+        while True:
+            notification = None
+            if subscription is not None:
+                try:
+                    notification = await subscription.next(SUBSCRIBE_TIMEOUT_SECONDS)
+                except Exception:
+                    logging.getLogger(__name__).debug(
+                        "Generation pub/sub failed; DB polling task=%s",
+                        task_id,
+                        exc_info=True,
+                    )
+                    await subscription.__aexit__(None, None, None)
+                    subscription = None
+            else:
+                await anyio.sleep(0.5)
+
+            if notification is not None:
+                sequence = notification.get("sequence")
+                if not isinstance(sequence, int) or sequence <= last_sequence:
+                    continue
+                if sequence == last_sequence + 1:
+                    payload = _event_payload_from_notification(task_id, notification)
+                    if payload is not None:
+                        last_sequence = sequence
+                        yield payload
+                        if notification.get("event_type") in _TERMINAL_EVENT_TYPES:
+                            saw_terminal = True
+                            # Trailing rows (e.g. cowork sync) committed right after done.
+                            payloads, _ = await _drain_db()
+                            for extra in payloads:
+                                yield extra
+                            return
+                        continue
+                # Gap: catch up from the DB.
+
+            payloads, task_terminal = await _drain_db()
+            for payload in payloads:
+                yield payload
+            if saw_terminal:
+                return
+            if task_terminal:
+                async for payload in _finish_terminal():
+                    yield payload
+                return
+    finally:
+        if subscription is not None:
+            await subscription.__aexit__(None, None, None)
+
+
 async def _stream_task_events_ws(
     websocket: WebSocket, task_id: UUID, *, after_sequence: int = 0
 ) -> None:
-    last_sequence = after_sequence
-    # Initial catch-up from DB, then prefer Redis pub/sub with periodic DB fallback.
-    with Session(engine) as stream_session:
-        events = _fetch_generation_events_after(stream_session, task_id, last_sequence)
-        for event in events:
-            last_sequence = event.sequence
-            await _ws_send_event(websocket, _event_payload_from_record(event))
-        if _task_is_terminal(stream_session, task_id) and not events:
-            return
-
-    try:
-        async for notification in iter_generation_notifications(task_id):
-            if notification is not None:
-                sequence = notification.get("sequence")
-                if isinstance(sequence, int) and sequence > last_sequence:
-                    # Prefer contiguous notify payloads; fall back to DB on gaps.
-                    if sequence == last_sequence + 1:
-                        payload = _event_payload_from_notification(task_id, notification)
-                        if payload is not None:
-                            last_sequence = sequence
-                            await _ws_send_event(websocket, payload)
-                            if notification.get("event_type") in {"done", "error"}:
-                                with Session(engine) as stream_session:
-                                    events = _fetch_generation_events_after(
-                                        stream_session, task_id, last_sequence
-                                    )
-                                    for event in events:
-                                        last_sequence = event.sequence
-                                        await _ws_send_event(
-                                            websocket, _event_payload_from_record(event)
-                                        )
-                                return
-                            continue
-                    with Session(engine) as stream_session:
-                        events = _fetch_generation_events_after(
-                            stream_session, task_id, last_sequence
-                        )
-                        for event in events:
-                            last_sequence = event.sequence
-                            await _ws_send_event(
-                                websocket, _event_payload_from_record(event)
-                            )
-                        if notification.get("event_type") in {"done", "error"}:
-                            return
-                continue
-
-            with Session(engine) as stream_session:
-                events = _fetch_generation_events_after(
-                    stream_session, task_id, last_sequence
-                )
-                for event in events:
-                    last_sequence = event.sequence
-                    await _ws_send_event(websocket, _event_payload_from_record(event))
-                if _task_is_terminal(stream_session, task_id) and not events:
-                    return
-    except WebSocketDisconnect:
-        raise
-    except Exception:
-        logging.getLogger(__name__).debug(
-            "Generation pub/sub unavailable; falling back to DB poll task=%s",
-            task_id,
-            exc_info=True,
-        )
-        while True:
-            with Session(engine) as stream_session:
-                events = _fetch_generation_events_after(
-                    stream_session, task_id, last_sequence
-                )
-                for event in events:
-                    last_sequence = event.sequence
-                    await _ws_send_event(websocket, _event_payload_from_record(event))
-                if _task_is_terminal(stream_session, task_id) and not events:
-                    return
-            await anyio.sleep(0.5)
+    async for payload in _iter_task_event_payloads(task_id, after_sequence=after_sequence):
+        await _ws_send_event(websocket, payload)
 
 
 async def _stream_task_events_sse(task_id: UUID, *, after_sequence: int = 0):
-    last_sequence = after_sequence
-    with Session(engine) as stream_session:
-        events = _fetch_generation_events_after(stream_session, task_id, last_sequence)
-        for event in events:
-            last_sequence = event.sequence
-            payload = _event_payload_from_record(event)
-            yield f"data: {json.dumps(payload)}\n\n"
-        if _task_is_terminal(stream_session, task_id) and not events:
-            return
-
-    try:
-        async for notification in iter_generation_notifications(task_id):
-            if notification is not None:
-                sequence = notification.get("sequence")
-                if isinstance(sequence, int) and sequence > last_sequence:
-                    if sequence == last_sequence + 1:
-                        payload = _event_payload_from_notification(task_id, notification)
-                        if payload is not None:
-                            last_sequence = sequence
-                            yield f"data: {json.dumps(payload)}\n\n"
-                            if notification.get("event_type") in {"done", "error"}:
-                                with Session(engine) as stream_session:
-                                    events = _fetch_generation_events_after(
-                                        stream_session, task_id, last_sequence
-                                    )
-                                    for event in events:
-                                        last_sequence = event.sequence
-                                        payload = _event_payload_from_record(event)
-                                        yield f"data: {json.dumps(payload)}\n\n"
-                                return
-                            continue
-                    with Session(engine) as stream_session:
-                        events = _fetch_generation_events_after(
-                            stream_session, task_id, last_sequence
-                        )
-                        for event in events:
-                            last_sequence = event.sequence
-                            payload = _event_payload_from_record(event)
-                            yield f"data: {json.dumps(payload)}\n\n"
-                        if notification.get("event_type") in {"done", "error"}:
-                            return
-                continue
-
-            with Session(engine) as stream_session:
-                events = _fetch_generation_events_after(
-                    stream_session, task_id, last_sequence
-                )
-                for event in events:
-                    last_sequence = event.sequence
-                    payload = _event_payload_from_record(event)
-                    yield f"data: {json.dumps(payload)}\n\n"
-                if _task_is_terminal(stream_session, task_id) and not events:
-                    return
-    except Exception:
-        logging.getLogger(__name__).debug(
-            "Generation pub/sub unavailable; falling back to DB poll task=%s",
-            task_id,
-            exc_info=True,
-        )
-        while True:
-            with Session(engine) as stream_session:
-                events = _fetch_generation_events_after(
-                    stream_session, task_id, last_sequence
-                )
-                for event in events:
-                    last_sequence = event.sequence
-                    payload = _event_payload_from_record(event)
-                    yield f"data: {json.dumps(payload)}\n\n"
-                if _task_is_terminal(stream_session, task_id) and not events:
-                    return
-            await anyio.sleep(0.5)
+    async for payload in _iter_task_event_payloads(task_id, after_sequence=after_sequence):
+        yield f"data: {json.dumps(payload)}\n\n"
 
 
 async def _run_agentic_loop(

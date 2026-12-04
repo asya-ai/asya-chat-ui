@@ -2,6 +2,7 @@
 
 from app.services.mcp.bridge import (
     discover_mcp_snapshots,
+    discover_resolved_mcp_snapshots,
     ensure_mcp_cache_sync,
     get_mcp_snapshots,
     mcp_action_summary,
@@ -20,6 +21,7 @@ __all__ = [
     "McpInclude",
     "McpServerConfig",
     "discover_mcp_snapshots",
+    "discover_resolved_mcp_snapshots",
     "ensure_mcp_cache_sync",
     "get_mcp_snapshots",
     "mcp_action_summary",

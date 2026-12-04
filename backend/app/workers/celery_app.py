@@ -4,6 +4,7 @@ import logging
 import os
 
 from celery import Celery
+from celery.signals import worker_process_init
 
 
 def _get_broker_url() -> str:
@@ -77,6 +78,14 @@ celery_app.conf.update(
 )
 
 celery_app.autodiscover_tasks(["app.workers"])
+
+@worker_process_init.connect
+def _reset_db_pool_in_child(**_kwargs: object) -> None:
+    """Never share the parent's pooled DB sockets with prefork children."""
+    from app.db.session import reset_engine_after_fork
+
+    reset_engine_after_fork()
+
 
 # Register worker lifecycle hooks (scraper DNS probe, interrupted-gen resume).
 from app.workers import generation_resume as _generation_resume  # noqa: E402,F401

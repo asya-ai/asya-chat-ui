@@ -73,8 +73,104 @@ const looksLikeHtml = (body) => /<html[\s>]|<body[\s>]|<div[\s>]|<p[\s>]/i.test(
 const DEFAULT_FETCH_HEADERS = {
   "User-Agent": HTTP_FETCH_USER_AGENT,
   "Accept-Language": "en-US,en;q=0.9",
+  // Prefer markdown: sites built for AI readers serve it via content negotiation.
   Accept:
-    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "text/markdown,text/html;q=0.9,application/xhtml+xml;q=0.9,text/plain;q=0.8,application/xml;q=0.7,*/*;q=0.5",
+};
+
+export const isMarkdownContentType = (contentType) => {
+  const type = contentTypeBase(contentType);
+  return type === "text/markdown" || type === "text/x-markdown";
+};
+
+const markdownTitle = (markdown) => {
+  const match = String(markdown || "").match(/^#\s+(.+)$/m);
+  return match ? match[1].trim() : "";
+};
+
+const attrValue = (tag, name) => {
+  const match = tag.match(new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i"));
+  return match ? (match[1] ?? match[2] ?? match[3] ?? "").trim() : "";
+};
+
+/** `<link rel="alternate" type="text/markdown" href="...">` from the page head. */
+export const findMarkdownAlternate = (html, baseUrl) => {
+  const tags = String(html || "").match(/<link\b[^>]*>/gi) || [];
+  for (const tag of tags) {
+    const rel = attrValue(tag, "rel").toLowerCase().split(/\s+/);
+    if (!rel.includes("alternate")) continue;
+    if (!isMarkdownContentType(attrValue(tag, "type"))) continue;
+    const href = attrValue(tag, "href");
+    if (!href) continue;
+    try {
+      return new URL(href.replace(/&amp;/g, "&"), baseUrl).href;
+    } catch {
+      // ignore malformed href
+    }
+  }
+  return null;
+};
+
+const isRootPath = (urlString) => {
+  try {
+    const { pathname, search } = new URL(urlString);
+    return (pathname === "/" || pathname === "") && !search;
+  } catch {
+    return false;
+  }
+};
+
+const asMarkdownResult = (doc, textLimit) => {
+  let markdown = String(doc.body || "");
+  if (!markdown.trim()) return null;
+  if (textLimit && markdown.length > textLimit) markdown = markdown.slice(0, textLimit);
+  return {
+    finalUrl: doc.finalUrl,
+    title: markdownTitle(markdown) || filenameFromUrl(doc.finalUrl),
+    markdown,
+  };
+};
+
+/**
+ * Find a markdown version of an already-fetched page, so it is passed through
+ * as-is instead of being re-rendered and re-converted:
+ * 1. the response itself is markdown (Accept: text/markdown honoured),
+ * 2. the HTML advertises <link rel="alternate" type="text/markdown">,
+ * 3. for a site root, /llms.txt.
+ */
+export const resolveMarkdownVersion = async (
+  doc,
+  { validateUrl, timeoutMs = 8000, textLimit } = {},
+) => {
+  if (!doc?.body) return null;
+  if (isMarkdownContentType(doc.contentType)) {
+    return asMarkdownResult(doc, textLimit);
+  }
+  if (!isHtmlContentType(doc.contentType) && !looksLikeHtml(doc.body)) return null;
+
+  const candidates = [];
+  const alternate = findMarkdownAlternate(doc.body, doc.finalUrl);
+  if (alternate && alternate !== doc.finalUrl) candidates.push(alternate);
+  if (isRootPath(doc.finalUrl)) {
+    candidates.push(new URL("/llms.txt", doc.finalUrl).href);
+  }
+  for (const candidate of candidates) {
+    try {
+      const alt = await fetchDocument(candidate, { validateUrl, timeoutMs });
+      const usable =
+        isMarkdownContentType(alt.contentType) ||
+        (isPlainTextContentType(alt.contentType) && !looksLikeHtml(alt.body));
+      if (!usable) continue;
+      const result = asMarkdownResult(alt, textLimit);
+      if (result) {
+        if (!markdownTitle(result.markdown) && doc.title) result.title = doc.title;
+        return result;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
 };
 
 /**
@@ -136,7 +232,9 @@ export const fetchDocument = async (
       finalUrl,
       contentType,
       body,
-      title: titleFromHtml(body) || filenameFromUrl(finalUrl),
+      title:
+        (isMarkdownContentType(contentType) ? markdownTitle(body) : titleFromHtml(body)) ||
+        filenameFromUrl(finalUrl),
     };
   }
   throw new Error(`Too many redirects for ${urlString}`);

@@ -223,6 +223,7 @@ export const en = {
   chat_thought_for_activity: "Thought for {time} ({activity})",
   chat_generating_image: "Generating image",
   chat_create_image: "Create an image",
+  chat_send_failed: "Couldn't send.",
   chat_generation_failed: "Generation failed. Please retry.",
   chat_generation_cancelled: "Generation cancelled.",
   chat_usage_limit_exceeded: "Chat usage limit exceeded",

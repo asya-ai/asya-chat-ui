@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -110,3 +111,65 @@ async def iter_generation_notifications(
                 await client.aclose()
             except Exception:
                 logger.debug("Failed to close generation redis client", exc_info=True)
+
+
+class GenerationSubscription:
+    """Subscribe *before* reading the DB backlog so no event falls in between.
+
+    ``async with GenerationSubscription(task_id) as sub: await sub.next(timeout)``
+    returns a parsed payload, or ``None`` on timeout. Raises if Redis is down so
+    callers can fall back to DB polling.
+    """
+
+    def __init__(self, task_id: UUID | str) -> None:
+        self._channel = generation_channel(task_id)
+        self._client: aioredis.Redis | None = None
+        self._pubsub: aioredis.client.PubSub | None = None
+
+    async def __aenter__(self) -> "GenerationSubscription":
+        self._client = aioredis.from_url(_broker_url(), decode_responses=True)
+        self._pubsub = self._client.pubsub()
+        try:
+            await self._pubsub.subscribe(self._channel)
+        except Exception:
+            await self.__aexit__(None, None, None)
+            raise
+        return self
+
+    async def next(self, timeout_seconds: float) -> dict[str, Any] | None:
+        assert self._pubsub is not None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            message = await self._pubsub.get_message(
+                ignore_subscribe_messages=True, timeout=remaining
+            )
+            if message is None:
+                return None
+            data = message.get("data")
+            if not isinstance(data, str):
+                continue
+            try:
+                parsed = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                return parsed
+
+    async def __aexit__(self, *_exc: object) -> None:
+        if self._pubsub is not None:
+            try:
+                await self._pubsub.unsubscribe(self._channel)
+                await self._pubsub.aclose()
+            except Exception:
+                logger.debug("Failed to close generation pubsub", exc_info=True)
+            self._pubsub = None
+        if self._client is not None:
+            try:
+                await self._client.aclose()
+            except Exception:
+                logger.debug("Failed to close generation redis client", exc_info=True)
+            self._client = None

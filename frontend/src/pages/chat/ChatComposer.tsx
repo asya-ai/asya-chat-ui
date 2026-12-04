@@ -64,6 +64,8 @@ type SlashMenuItem =
 type ChatComposerProps = {
   placeholder: string
   loading: boolean
+  /** Block send while uploads or pre-stream work runs (avoids silent no-ops). */
+  sendPending?: boolean
   readOnly?: boolean
   isDragActive: boolean
   pendingAttachments: ChatMessageAttachmentInput[]
@@ -105,6 +107,7 @@ type ChatComposerProps = {
 export const ChatComposer = ({
   placeholder,
   loading,
+  sendPending = false,
   readOnly = false,
   isDragActive,
   pendingAttachments,
@@ -396,7 +399,8 @@ export const ChatComposer = ({
     updateCursorFromTextarea(event.target)
   }
 
-  const canSend = !readOnly && (hasText || pendingAttachments.length > 0)
+  const canSend =
+    !readOnly && !sendPending && (hasText || pendingAttachments.length > 0)
 
   const handleTextareaKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (slashMenuOpen && slashMenuItems.length > 0) {

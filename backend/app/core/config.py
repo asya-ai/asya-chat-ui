@@ -108,6 +108,14 @@ class Settings(BaseSettings):
     perplexity_model: str = Field(
         default="sonar-pro", validation_alias="PERPLEXITY_MODEL"
     )
+    # "search" = raw Search API (ranked results + snippets, per-request price, fast);
+    # "sonar" = chat completions with perplexity_model (LLM-written answer, slower).
+    perplexity_search_mode: str = Field(
+        default="search", validation_alias="PERPLEXITY_SEARCH_MODE"
+    )
+    perplexity_search_tokens_per_page: int = Field(
+        default=1024, validation_alias="PERPLEXITY_SEARCH_TOKENS_PER_PAGE"
+    )
     smtp_user: str = Field(default="", validation_alias="SMTP_USER")
     smtp_password: str = Field(default="", validation_alias="SMTP_PASSWORD")
     smtp_email: str = Field(default="", validation_alias="SMTP_EMAIL")
@@ -139,6 +147,10 @@ class Settings(BaseSettings):
     agent_embedding_batch_size: int = Field(
         default=16, validation_alias="AGENT_EMBEDDING_BATCH_SIZE"
     )
+    # Drop the embedder from memory after this many idle seconds (it's rarely used).
+    agent_embedding_idle_release_seconds: float = Field(
+        default=60.0, validation_alias="AGENT_EMBEDDING_IDLE_RELEASE_SECONDS"
+    )
     # Full dense scan is fine for small corpora; above this, use FTS candidates.
     agent_embedding_full_scan_max: int = Field(
         default=400, validation_alias="AGENT_EMBEDDING_FULL_SCAN_MAX"
@@ -148,6 +160,13 @@ class Settings(BaseSettings):
     )
     mcp_cache_ttl_seconds: int = Field(
         default=300, validation_alias="MCP_CACHE_TTL_SECONDS"
+    )
+    tool_search_enabled: bool = Field(
+        default=True, validation_alias="TOOL_SEARCH_ENABLED"
+    )
+    # Defer MCP tools behind tool_search only when at least this many are configured.
+    tool_search_min_tools: int = Field(
+        default=12, validation_alias="TOOL_SEARCH_MIN_TOOLS"
     )
     mcp_connect_timeout_seconds: int = Field(
         default=15, validation_alias="MCP_CONNECT_TIMEOUT_SECONDS"

@@ -65,7 +65,10 @@ TOOL_SYSTEM_PROMPTS: dict[str, str] = {
     "search_spreadsheet": "Search attached .xlsx cells.",
     "replace_spreadsheet_text": "Find/replace in attached .xlsx; returns updated file.",
     "web_search": (
-        "Use web_search for fresh or uncertain facts. Keep queries focused and minimal."
+        "Use web_search for fresh or uncertain facts. Keep queries focused and minimal. "
+        "Put several queries in one call (queries=[...]) instead of calling it repeatedly. "
+        "Results include page snippets; answer from them when they are sufficient and "
+        "only web_scrape a page when you need details the snippets do not cover."
     ),
     "web_scrape": (
         "Use web_scrape to read specific pages returned by search or provided by the user. "

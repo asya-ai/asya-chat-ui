@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
 import logging
 import threading
 import time
@@ -129,6 +130,117 @@ def _snapshot_from_discovered(server: McpServerConfig, discovered: dict[str, Any
     )
 
 
+_REDIS_CACHE_PREFIX = "chatui:mcp:discovery:"
+# Shared cache outlives the soft TTL so a stale snapshot can be served while a
+# background refresh runs (stale-while-revalidate) instead of blocking a chat turn.
+_REDIS_HARD_TTL_MULTIPLIER = 12
+_refreshing: set[str] = set()
+# Failed handshakes are remembered briefly so a dead server does not add its
+# full connect timeout to every chat turn.
+_FAILURE_TTL_SECONDS = 60.0
+_discovery_failures: dict[str, float] = {}
+
+
+def _discovered_to_cache(discovered: dict[str, Any]) -> dict[str, Any]:
+    caps = discovered.get("capabilities")
+    return {
+        "tools": list(discovered.get("tools") or []),
+        "resources": list(discovered.get("resources") or []),
+        "resource_templates": list(discovered.get("resource_templates") or []),
+        "prompts": list(discovered.get("prompts") or []),
+        "resources_cap": getattr(caps, "resources", None) is not None if caps is not None else False,
+        "prompts_cap": getattr(caps, "prompts", None) is not None if caps is not None else False,
+        "stored_at": time.time(),
+    }
+
+
+def _discovered_from_cache(data: dict[str, Any]) -> dict[str, Any]:
+    from types import SimpleNamespace
+
+    return {
+        "tools": data.get("tools") or [],
+        "resources": data.get("resources") or [],
+        "resource_templates": data.get("resource_templates") or [],
+        "prompts": data.get("prompts") or [],
+        "capabilities": SimpleNamespace(
+            resources=True if data.get("resources_cap") else None,
+            prompts=True if data.get("prompts_cap") else None,
+        ),
+    }
+
+
+def _redis_get(key: str) -> dict[str, Any] | None:
+    try:
+        from app.services.generation_event_bus import get_sync_redis
+
+        raw = get_sync_redis().get(_REDIS_CACHE_PREFIX + key)
+        if not raw:
+            return None
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except Exception:
+        logger.debug("MCP discovery redis read failed", exc_info=True)
+        return None
+
+
+def _redis_set(key: str, data: dict[str, Any], ttl: int) -> None:
+    try:
+        from app.services.generation_event_bus import get_sync_redis
+
+        get_sync_redis().set(
+            _REDIS_CACHE_PREFIX + key,
+            json.dumps(data, ensure_ascii=False, default=str),
+            ex=max(ttl * _REDIS_HARD_TTL_MULTIPLIER, ttl),
+        )
+    except Exception:
+        logger.debug("MCP discovery redis write failed", exc_info=True)
+
+
+async def _discover_live(
+    key: str, server: McpServerConfig, ttl: int
+) -> McpServerSnapshot | None:
+    started = time.perf_counter()
+    try:
+        discovered = await discover_server_capabilities(server)
+    except Exception as exc:
+        logger.warning("MCP discovery failed for %s: %s", server.id, exc, exc_info=True)
+        with _discovery_lock:
+            _discovery_failures[key] = time.monotonic()
+        return None
+    snapshot = _snapshot_from_discovered(server, discovered)
+    with _discovery_lock:
+        _discovery_cache[key] = (snapshot, time.monotonic())
+        _discovery_failures.pop(key, None)
+    await asyncio.to_thread(_redis_set, key, _discovered_to_cache(discovered), ttl)
+    logger.info(
+        "MCP server ready id=%s tools=%s resources=%s prompts=%s discover_ms=%s",
+        server.id,
+        len(snapshot.tools),
+        len(snapshot.resources) + len(snapshot.resource_templates),
+        len(snapshot.prompts),
+        int((time.perf_counter() - started) * 1000),
+    )
+    return snapshot
+
+
+def _refresh_in_background(key: str, server: McpServerConfig, ttl: int) -> None:
+    with _discovery_lock:
+        if key in _refreshing:
+            return
+        _refreshing.add(key)
+
+    def _run() -> None:
+        try:
+            asyncio.run(_discover_live(key, server, ttl))
+        except Exception:
+            logger.debug("MCP background refresh failed for %s", server.id, exc_info=True)
+        finally:
+            with _discovery_lock:
+                _refreshing.discard(key)
+
+    threading.Thread(target=_run, name=f"mcp-refresh-{server.id}", daemon=True).start()
+
+
 async def _discover_snapshot(
     *,
     org_id: UUID,
@@ -143,24 +255,27 @@ async def _discover_snapshot(
     if not force:
         with _discovery_lock:
             cached = _discovery_cache.get(key)
-            if cached and (time.monotonic() - cached[1]) < ttl:
-                return cached[0]
-    try:
-        discovered = await discover_server_capabilities(server)
-    except Exception as exc:
-        logger.warning("MCP discovery failed for %s: %s", slug, exc, exc_info=True)
-        return None
-    snapshot = _snapshot_from_discovered(server, discovered)
-    with _discovery_lock:
-        _discovery_cache[key] = (snapshot, time.monotonic())
-    logger.info(
-        "MCP server ready id=%s tools=%s resources=%s prompts=%s",
-        slug,
-        len(snapshot.tools),
-        len(snapshot.resources) + len(snapshot.resource_templates),
-        len(snapshot.prompts),
-    )
-    return snapshot
+        if cached and (time.monotonic() - cached[1]) < ttl:
+            return cached[0]
+        # Shared across Celery children / API workers (in-process cache dies on recycle).
+        shared = await asyncio.to_thread(_redis_get, key)
+        if shared is not None:
+            snapshot = _snapshot_from_discovered(server, _discovered_from_cache(shared))
+            age = max(0.0, time.time() - float(shared.get("stored_at") or 0))
+            with _discovery_lock:
+                _discovery_cache[key] = (snapshot, time.monotonic() - min(age, ttl))
+            if age >= ttl:
+                _refresh_in_background(key, server, ttl)
+            return snapshot
+        if cached:
+            # Stale in-process copy beats blocking the turn on a live handshake.
+            _refresh_in_background(key, server, ttl)
+            return cached[0]
+        with _discovery_lock:
+            failed_at = _discovery_failures.get(key)
+        if failed_at is not None and (time.monotonic() - failed_at) < _FAILURE_TTL_SECONDS:
+            return None
+    return await _discover_live(key, server, ttl)
 
 
 async def discover_mcp_snapshots(
@@ -171,18 +286,40 @@ async def discover_mcp_snapshots(
     force: bool = False,
 ) -> list[McpServerSnapshot]:
     resolved = resolve_effective_mcp_servers(session, org_id=org_id, user_id=user_id)
+    return await discover_resolved_mcp_snapshots(
+        resolved, org_id=org_id, user_id=user_id, force=force
+    )
+
+
+async def discover_resolved_mcp_snapshots(
+    resolved: list[Any],
+    *,
+    org_id: UUID,
+    user_id: UUID,
+    force: bool = False,
+) -> list[McpServerSnapshot]:
+    """Discover all servers concurrently (was sequential: N handshakes back to back)."""
+    results = await asyncio.gather(
+        *(
+            _discover_snapshot(
+                org_id=org_id,
+                user_id=user_id,
+                slug=item.config.id,
+                auth_fingerprint=item.auth_fingerprint,
+                server=item.config,
+                force=force,
+            )
+            for item in resolved
+        ),
+        return_exceptions=True,
+    )
     snapshots: list[McpServerSnapshot] = []
-    for item in resolved:
-        snapshot = await _discover_snapshot(
-            org_id=org_id,
-            user_id=user_id,
-            slug=item.config.id,
-            auth_fingerprint=item.auth_fingerprint,
-            server=item.config,
-            force=force,
-        )
-        if snapshot is not None:
-            snapshots.append(snapshot)
+    for item, result in zip(resolved, results):
+        if isinstance(result, BaseException):
+            logger.warning("MCP discovery failed for %s: %s", item.config.id, result)
+            continue
+        if result is not None:
+            snapshots.append(result)
     return snapshots
 
 
@@ -228,6 +365,8 @@ def mcp_guidance_for_tools(enabled_tool_names: list[str] | set[str] | None) -> s
         return None
     lines = [
         "Configured MCP data sources are available as tools named `{server_id}__{tool}`.",
+        "Their tools may not be loaded yet: `tool_search` lists every available `{server_id}__{tool}` name. "
+        "When a question touches a server's domain, load its tools with `tool_search` and use them before web_search.",
         "Prefer these over web_search when the question is about that source's domain.",
         "Servers may also expose list_resources/read_resource and list_prompts/get_prompt meta-tools.",
         "Large MCP responses are stored as JSON under /workspace/data/; the tool returns shape + sample + artifact_id.",
@@ -262,7 +401,12 @@ def register_mcp_tools(
     )
     set_active_mcp_snapshots(snapshots)
     chat_key = str(chat_id) if chat_id else None
-    _register_snapshots(registry, snapshots, chat_id=chat_key)
+    total_tools = sum(len(snap.tools) for snap in snapshots)
+    deferred = bool(
+        settings.tool_search_enabled
+        and total_tools >= max(1, int(settings.tool_search_min_tools))
+    )
+    _register_snapshots(registry, snapshots, chat_id=chat_key, deferred=deferred)
     if chat_key and snapshots:
         register_mcp_data_tools(registry, chat_id=chat_key)
 
@@ -272,6 +416,7 @@ def _register_snapshots(
     snapshots: list[McpServerSnapshot],
     *,
     chat_id: str | None = None,
+    deferred: bool = False,
 ) -> None:
     for snap in snapshots:
         server = snap.server
@@ -326,8 +471,7 @@ def _register_snapshots(
                     description=tool.description,
                     parameters=tool.input_schema,
                 ),
-                _handler,
-            )
+                _handler, deferred=deferred)
 
         if snap.has_resources:
             list_name = mcp_tool_name(server.id, META_LIST_RESOURCES)
@@ -388,8 +532,7 @@ def _register_snapshots(
                     ),
                     parameters={"type": "object", "properties": {}},
                 ),
-                _list_resources_handler,
-            )
+                _list_resources_handler, deferred=deferred)
             registry.register(
                 ToolSpec(
                     name=read_name,
@@ -407,8 +550,7 @@ def _register_snapshots(
                         "required": ["uri"],
                     },
                 ),
-                _read_resource_handler,
-            )
+                _read_resource_handler, deferred=deferred)
 
         if snap.has_prompts:
             list_name = mcp_tool_name(server.id, META_LIST_PROMPTS)
@@ -469,8 +611,7 @@ def _register_snapshots(
                     ),
                     parameters={"type": "object", "properties": {}},
                 ),
-                _list_prompts_handler,
-            )
+                _list_prompts_handler, deferred=deferred)
             registry.register(
                 ToolSpec(
                     name=get_name,
@@ -493,8 +634,7 @@ def _register_snapshots(
                         "required": ["name"],
                     },
                 ),
-                _get_prompt_handler,
-            )
+                _get_prompt_handler, deferred=deferred)
 
 
 def mcp_action_summary(name: str, arguments: dict[str, Any] | None = None) -> str | None:

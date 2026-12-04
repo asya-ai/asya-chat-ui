@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta
 import inspect
 import logging
 from typing import Any
 from uuid import UUID
+import hashlib
 import json
 from uuid import uuid4
 
@@ -81,6 +83,8 @@ from app.services.langchain_runtime import (
     retrieve_agent_chunks,
 )
 from app.services.generation_event_bus import publish_generation_event
+from app.services.mcp import discover_resolved_mcp_snapshots
+from app.services.mcp.registry import resolve_effective_mcp_servers
 from app.services.providers.base import ChatUsage
 from app.services.instance_providers import get_provider_for_org
 from app.services.feature_events import persist_feature_events
@@ -102,6 +106,7 @@ from app.services.tools.image_tool import (
 from app.workers.celery_app import celery_app
 
 logger = logging.getLogger(__name__)
+DELTA_ROW_WRITE_INTERVAL_SECONDS = 1.0
 SUMMARY_HEAD_MESSAGES = 4
 SUMMARY_TAIL_MESSAGES = 12
 SUMMARY_MAX_TRANSCRIPT_CHARS = 24000
@@ -263,6 +268,7 @@ class _DbDeltaSender:
         existing = (assistant_message.content or "") if assistant_message is not None else ""
         self._content = existing
         self.emitted = bool(existing.strip())
+        self._last_row_write = 0.0
 
     async def send(self, payload: dict) -> None:
         delta = payload.get("delta") if isinstance(payload, dict) else None
@@ -270,7 +276,13 @@ class _DbDeltaSender:
             return
         self.emitted = True
         self._content += str(delta)
-        if self._assistant_message is not None:
+        now = time.monotonic()
+        # Rewriting the whole growing message row on every token is O(n^2) bytes;
+        # events carry every delta, and the final content is set after the loop.
+        if self._assistant_message is not None and (
+            now - self._last_row_write >= DELTA_ROW_WRITE_INTERVAL_SECONDS
+        ):
+            self._last_row_write = now
             self._assistant_message.content = self._content
             self._session.add(self._assistant_message)
             if self._chat is not None:
@@ -544,6 +556,45 @@ def _build_summary_transcript(messages: list[dict[str, Any]]) -> str:
     return transcript
 
 
+_CONTEXT_SUMMARY_PREFIX = "chatui:ctxsum:"
+_CONTEXT_SUMMARY_TTL_SECONDS = 60 * 60 * 24 * 7
+
+
+def _messages_hash(messages: list[dict[str, Any]]) -> str:
+    raw = json.dumps(
+        [(m.get("role"), m.get("content"), m.get("tool_calls")) for m in messages],
+        sort_keys=True,
+        default=str,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _load_context_summary(chat_id: UUID) -> dict[str, Any] | None:
+    try:
+        from app.services.generation_event_bus import get_sync_redis
+
+        raw = get_sync_redis().get(f"{_CONTEXT_SUMMARY_PREFIX}{chat_id}")
+        data = json.loads(raw) if raw else None
+        return data if isinstance(data, dict) else None
+    except Exception:
+        logger.debug("Context summary cache read failed chat=%s", chat_id, exc_info=True)
+        return None
+
+
+def _store_context_summary(chat_id: UUID, data: dict[str, Any]) -> None:
+    try:
+        from app.services.generation_event_bus import get_sync_redis
+
+        get_sync_redis().set(
+            f"{_CONTEXT_SUMMARY_PREFIX}{chat_id}",
+            json.dumps(data, ensure_ascii=False),
+            ex=_CONTEXT_SUMMARY_TTL_SECONDS,
+        )
+    except Exception:
+        logger.debug("Context summary cache write failed chat=%s", chat_id, exc_info=True)
+
+
 async def _summarize_context_if_needed(
     *,
     session: Session,
@@ -552,6 +603,7 @@ async def _summarize_context_if_needed(
     provider: Any,
     model: ChatModel,
     messages: list[dict[str, Any]],
+    chat_id: UUID | None = None,
 ) -> list[dict[str, Any]]:
     token_limit = model.context_length
     if token_limit is None:
@@ -559,13 +611,42 @@ async def _summarize_context_if_needed(
     if len(messages) <= MAX_CONTEXT_MESSAGES and _estimate_tokens(messages) <= token_limit:
         return messages
 
-    head = messages[:SUMMARY_HEAD_MESSAGES]
+    # Never summarize the system prefix (main prompt, project instructions, tools).
+    leading_system = 0
+    for item in messages:
+        if item.get("role") != "system":
+            break
+        leading_system += 1
+    head_len = max(SUMMARY_HEAD_MESSAGES, leading_system)
+    head = messages[:head_len]
     tail = messages[-SUMMARY_TAIL_MESSAGES:]
-    middle = messages[SUMMARY_HEAD_MESSAGES:-SUMMARY_TAIL_MESSAGES]
+    middle = messages[head_len:-SUMMARY_TAIL_MESSAGES]
     if not middle:
         return _truncate_messages(messages, token_limit=token_limit)
 
-    transcript = _build_summary_transcript(middle)
+    # Reuse the previous turn's summary when it still covers a prefix of `middle`:
+    # without this, every turn of a long chat paid a blocking summary LLM call.
+    cached = _load_context_summary(chat_id) if chat_id else None
+    prior_summary: str | None = None
+    uncovered = middle
+    if cached:
+        covered = int(cached.get("covered") or 0)
+        if 0 < covered <= len(middle) and cached.get("hash") == _messages_hash(middle[:covered]):
+            prior_summary = str(cached.get("summary") or "") or None
+            uncovered = middle[covered:]
+    if prior_summary:
+        reduced = [
+            *head,
+            {"role": "system", "content": f"Conversation summary so far:\n{prior_summary}"},
+            *uncovered,
+            *tail,
+        ]
+        if len(reduced) <= MAX_CONTEXT_MESSAGES and _estimate_tokens(reduced) <= token_limit:
+            return reduced
+
+    transcript = _build_summary_transcript(uncovered)
+    if prior_summary:
+        transcript = f"Earlier summary:\n{prior_summary}\n\nLater messages:\n{transcript}"
     if not transcript.strip():
         return _truncate_messages(messages, token_limit=token_limit)
 
@@ -614,6 +695,11 @@ async def _summarize_context_if_needed(
 
     if not summary_text:
         return _truncate_messages(messages, token_limit=token_limit)
+    if chat_id:
+        _store_context_summary(
+            chat_id,
+            {"covered": len(middle), "hash": _messages_hash(middle), "summary": summary_text},
+        )
 
     summary_message = {
         "role": "system",
@@ -674,6 +760,57 @@ def _persist_generation_usage_on_abort(
     )
 
 
+def _start_mcp_prefetch(
+    session: Session, *, org_id: UUID, user_id: UUID
+) -> "asyncio.Task[Any] | None":
+    try:
+        resolved = resolve_effective_mcp_servers(session, org_id=org_id, user_id=user_id)
+    except Exception:
+        logger.warning("MCP server resolution failed for prefetch", exc_info=True)
+        return None
+    if not resolved:
+        return None
+    # Own thread + event loop, like register_mcp_tools: MCP client sessions use
+    # anyio cancel scopes that must not share the generation loop.
+    return asyncio.ensure_future(
+        asyncio.to_thread(
+            asyncio.run,
+            discover_resolved_mcp_snapshots(resolved, org_id=org_id, user_id=user_id),
+        )
+    )
+
+
+def _start_agent_retrieval(
+    agent_id: UUID | None, history: list[ChatMessage]
+) -> "asyncio.Task[Any] | None":
+    if not agent_id:
+        return None
+    latest = next(
+        (
+            item
+            for item in reversed(history)
+            if item.role == "user" and item.content and item.content.strip()
+        ),
+        None,
+    )
+    if latest is None:
+        return None
+    query = latest.content
+
+    def _retrieve() -> Any:
+        # Own session: runs in a worker thread alongside the main session.
+        with Session(engine, expire_on_commit=False) as retrieval_session:
+            chunks = retrieve_agent_chunks(
+                retrieval_session, agent_id=agent_id, query=query, limit=6
+            )
+            for chunk, source, _score in chunks:
+                # Touch attributes used after the session closes.
+                _ = (chunk.content, source.id, source.title, source.url)
+            return chunks
+
+    return asyncio.ensure_future(asyncio.to_thread(_retrieve))
+
+
 async def _run_generation(task_id: UUID) -> None:
     with Session(engine) as session:
         task = session.get(ChatGenerationTask, task_id)
@@ -717,6 +854,10 @@ async def _run_generation(task_id: UUID) -> None:
             session.commit()
             return
 
+        # Network/CPU-bound setup runs concurrently with the DB bookkeeping below:
+        # MCP discovery (remote handshakes) and project-source retrieval (ONNX).
+        mcp_prefetch = _start_mcp_prefetch(session, org_id=chat.org_id, user_id=chat.user_id)
+
         history = session.scalars(
             select(ChatMessage)
             .where(ChatMessage.chat_id == chat.id)
@@ -724,6 +865,7 @@ async def _run_generation(task_id: UUID) -> None:
             .order_by(ChatMessage.created_at)
         ).all()
         history = [msg for msg in history if msg.id != task.assistant_message_id]
+        rag_prefetch = _start_agent_retrieval(chat.agent_id, history)
         history_attachments = session.scalars(
             select(ChatMessageAttachment).where(
                 ChatMessageAttachment.message_id.in_([message.id for message in history])
@@ -820,6 +962,13 @@ async def _run_generation(task_id: UUID) -> None:
         )
         pending_tool_attachments: list[dict[str, Any]] = []
         is_subagent_chat = bool(chat.is_subagent)
+        if mcp_prefetch is not None:
+            # Warms the discovery cache; register_mcp_tools then reads it instantly.
+            # Bounded: on timeout register_mcp_tools still resolves on its own.
+            await asyncio.wait(
+                {mcp_prefetch},
+                timeout=float(settings.mcp_connect_timeout_seconds) + 5.0,
+            )
         tool_registry = _build_tool_registry(
             session,
             chat.org_id,
@@ -883,7 +1032,7 @@ async def _run_generation(task_id: UUID) -> None:
                 model=model,
                 locale=task.metadata_json.get("locale") if task.metadata_json else None,
                 timezone=task.metadata_json.get("timezone") if task.metadata_json else None,
-                enabled_tool_names=[spec.name for spec in tool_registry.list_specs()],
+                enabled_tool_names=[spec.name for spec in tool_registry.all_specs()],
                 memories=user_memories,
             )
             active_cowork = get_active_document(session, chat.id)
@@ -936,12 +1085,21 @@ async def _run_generation(task_id: UUID) -> None:
                         agent_id=chat.agent_id,
                         user_id=chat.user_id,
                     )
-                    chunks = retrieve_agent_chunks(
-                        session,
-                        agent_id=chat.agent_id,
-                        query=latest_user_message.content,
-                        limit=6,
-                    )
+                    chunks = None
+                    if rag_prefetch is not None:
+                        try:
+                            chunks = await rag_prefetch
+                        except Exception:
+                            logger.warning(
+                                "Prefetched retrieval failed for task=%s", task.id, exc_info=True
+                            )
+                    if chunks is None:
+                        chunks = retrieve_agent_chunks(
+                            session,
+                            agent_id=chat.agent_id,
+                            query=latest_user_message.content,
+                            limit=6,
+                        )
                     context_blocks: list[str] = []
                     seen_agent_source_ids: set[str] = set()
                     for idx, (chunk, source, _score) in enumerate(chunks, start=1):
@@ -1050,6 +1208,7 @@ async def _run_generation(task_id: UUID) -> None:
                 provider=provider,
                 model=model,
                 messages=messages,
+                chat_id=None if chat.is_incognito else chat.id,
             )
 
             usage = ChatUsage(0, 0, 0, 0, 0, 0, 0)
@@ -1645,13 +1804,7 @@ async def _run_generation(task_id: UUID) -> None:
             task.status = GenerationStatus.failed
             task.error = error_text
             session.commit()
-            if title_task is not None:
-                try:
-                    await asyncio.wait_for(asyncio.shield(title_task), timeout=5.0)
-                except asyncio.TimeoutError:
-                    logger.debug("Chat title job still running after generation error")
-                except Exception:
-                    logger.debug("Chat title job failed", exc_info=True)
+            # Emit before waiting on the title job so the client leaves "streaming".
             _append_event(
                 session,
                 task.id,
@@ -1659,6 +1812,13 @@ async def _run_generation(task_id: UUID) -> None:
                 "error",
                 {"error": error_text},
             )
+            if title_task is not None:
+                try:
+                    await asyncio.wait_for(asyncio.shield(title_task), timeout=5.0)
+                except asyncio.TimeoutError:
+                    logger.debug("Chat title job still running after generation error")
+                except Exception:
+                    logger.debug("Chat title job failed", exc_info=True)
         finally:
             try:
                 from app.services.chat_filespace import filespace_chat_id

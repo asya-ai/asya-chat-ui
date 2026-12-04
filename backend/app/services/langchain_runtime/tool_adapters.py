@@ -80,7 +80,8 @@ class LangChainToolExecutor:
         self._tools: dict[str, StructuredTool] = {}
         # safe_name -> original schema key, per tool
         self._field_maps: dict[str, dict[str, str]] = {}
-        for spec in registry.list_specs():
+        # Build every tool (deferred ones too) so activated tools can execute.
+        for spec in registry.all_specs():
             self._tools[spec.name] = self._create_tool(spec)
 
     def list_specs(self) -> list[ToolSpec]:

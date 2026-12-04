@@ -11,6 +11,7 @@ import {
   documentToMarkdown,
   fetchDocument,
   isDirectTextDocument,
+  resolveMarkdownVersion,
 } from "./http_fetch.js";
 import { validateUrl } from "./url_safety.js";
 import {
@@ -706,8 +707,19 @@ app.post("/scrape", async (req, res) => {
       knownMode === "static" || looksLikeRawFile ? null : scrapeWithBrowser(url, browserMode);
     browserPromise?.catch(() => {}); // handled below; avoid unhandled rejection
 
+    // Pages that publish markdown for AI readers (Accept negotiation,
+    // <link rel="alternate" type="text/markdown">, /llms.txt) are passed
+    // through verbatim: never render or re-convert markdown.
+    await loadHttpDoc();
+    const nativeMarkdown = await resolveMarkdownVersion(httpDoc, {
+      validateUrl,
+      textLimit,
+    });
+    if (nativeMarkdown?.markdown) {
+      return res.json({ ...nativeMarkdown, method: "markdown" });
+    }
+
     if (knownMode !== "browser") {
-      await loadHttpDoc();
       // Plain text / JSON / etc. never need a browser.
       if (httpDoc && isDirectTextDocument(httpDoc)) {
         const direct = documentToMarkdown(httpDoc, { textLimit });

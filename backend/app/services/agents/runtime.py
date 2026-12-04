@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import ctypes
+import gc
 import math
 import re
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Iterable
 from uuid import UUID
@@ -16,39 +19,73 @@ from app.models import AgentChunk, AgentEmbedding, AgentSource, AgentSourceKind,
 from app.services.agents.chat_index import chat_source_visible_to_user
 from app.services.agents.onnx_embedder import load_onnx_embedder
 
+# The embedder (bge-m3 ONNX, ~0.6-2GB resident) is needed rarely, so it is
+# loaded on demand and released after a short idle period instead of living in
+# every prefork worker child forever.
 _embedding_model: Any | None = None
 _embedding_model_lock = threading.Lock()
+_embedding_users = 0
+_embedding_release_timer: threading.Timer | None = None
 
 
-def _get_embedding_model():
-    global _embedding_model
-    if _embedding_model is not None:
-        return _embedding_model
+def _release_embedding_model() -> None:
+    global _embedding_model, _embedding_release_timer
     with _embedding_model_lock:
-        if _embedding_model is not None:
-            return _embedding_model
-        try:
-            _embedding_model = load_onnx_embedder(settings.agent_embedding_model)
-        except Exception:
-            return None
-    return _embedding_model
+        _embedding_release_timer = None
+        if _embedding_users > 0 or _embedding_model is None:
+            return
+        _embedding_model = None
+    gc.collect()
+    try:  # hand freed heap pages back to the OS (glibc only)
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+@contextmanager
+def _embedding_model_session():
+    """Yield the embedder (or None), keeping it alive only while in use."""
+    global _embedding_model, _embedding_users, _embedding_release_timer
+    with _embedding_model_lock:
+        if _embedding_release_timer is not None:
+            _embedding_release_timer.cancel()
+            _embedding_release_timer = None
+        if _embedding_model is None:
+            try:
+                _embedding_model = load_onnx_embedder(settings.agent_embedding_model)
+            except Exception:
+                _embedding_model = None
+        model = _embedding_model
+        _embedding_users += 1
+    try:
+        yield model
+    finally:
+        with _embedding_model_lock:
+            _embedding_users -= 1
+            if _embedding_users == 0 and _embedding_model is not None:
+                idle = max(0.0, float(settings.agent_embedding_idle_release_seconds))
+                _embedding_release_timer = threading.Timer(idle, _release_embedding_model)
+                _embedding_release_timer.daemon = True
+                _embedding_release_timer.start()
 
 
 def _encode_documents(texts: list[str]) -> np.ndarray | None:
-    model = _get_embedding_model()
-    if model is None or not texts:
+    if not texts:
         return None
-    return np.asarray(
-        model.embed(texts, batch_size=settings.agent_embedding_batch_size),
-        dtype=np.float32,
-    )
+    with _embedding_model_session() as model:
+        if model is None:
+            return None
+        return np.asarray(
+            model.embed(texts, batch_size=settings.agent_embedding_batch_size),
+            dtype=np.float32,
+        )
 
 
 def _encode_query(text: str) -> np.ndarray | None:
-    model = _get_embedding_model()
-    if model is None:
-        return None
-    return np.asarray(model.embed([text])[0], dtype=np.float32)
+    with _embedding_model_session() as model:
+        if model is None:
+            return None
+        return np.asarray(model.embed([text])[0], dtype=np.float32)
 
 
 def chunk_text(content: str, chunk_size: int = 1200, overlap: int = 200) -> list[str]:

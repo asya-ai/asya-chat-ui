@@ -225,6 +225,7 @@ export const lv = {
   chat_thought_for_activity: "Domāja {time} ({activity})",
   chat_generating_image: "Ģenerē attēlu",
   chat_create_image: "Izveidot attēlu",
+  chat_send_failed: "Neizdevās nosūtīt.",
   chat_generation_failed: "Ģenerēšana neizdevās. Mēģiniet vēlreiz.",
   chat_generation_cancelled: "Ģenerēšana atcelta.",
   chat_usage_limit_exceeded: "Čata lietojuma limits pārsniegts",

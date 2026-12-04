@@ -683,6 +683,7 @@ export const ChatPage = () => {
     ChatMessageAttachmentInput[]
   >([])
   const [isUploadingAttachments, setIsUploadingAttachments] = useState(false)
+  const [isSendPreparing, setIsSendPreparing] = useState(false)
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const [isDragActive, setIsDragActive] = useState(false)
   const ATTACHMENTS_MAX_FILES = attachmentLimits.max_files
@@ -1522,6 +1523,27 @@ export const ChatPage = () => {
       })
     },
     [queryClient]
+  )
+
+  // Safety net: a stream that closed without a done/error event would leave the
+  // turn dimmed as "streaming" until reload — resync from the server instead.
+  const reconcileStreamEnd = useCallback(
+    (targetChatId: string) => {
+      const current = queryClient.getQueryData<ChatMessage[]>(["chatMessages", targetChatId])
+      const stillLive = current?.some(
+        (msg) =>
+          msg.role === "assistant" &&
+          (msg.generation_status === "queued" ||
+            msg.generation_status === "running" ||
+            msg.generation_status === "streaming")
+      )
+      if (!stillLive) return
+      chatApi
+        .messages(targetChatId)
+        .then((data) => replaceChatMessagesFor(targetChatId, data))
+        .catch(() => null)
+    },
+    [queryClient, replaceChatMessagesFor]
   )
 
   const replaceCurrentChatMessages = useCallback(
@@ -2876,6 +2898,7 @@ export const ChatPage = () => {
     let streamCancel: (() => void) | null = null
     let generationEpoch = 0
     composerBusyRef.current = true
+    setIsSendPreparing(true)
     try {
       let chat = activeChat
       if (isAgentMode && activeAgentId && chat && chat.agent_id !== activeAgentId) {
@@ -2884,7 +2907,10 @@ export const ChatPage = () => {
       if (!chat) {
         chat = await ensureChatCreated()
       }
-      if (!chat) return
+      if (!chat) {
+        toast.error(t("chat_send_failed"))
+        return
+      }
       requestChatId = chat.id
       let uploadedAttachments: ChatMessageAttachmentInput[] = []
       try {
@@ -2953,8 +2979,10 @@ export const ChatPage = () => {
       streamCancel = cancel
       currentCancelRef.current = cancel
       composerBusyRef.current = false
+      setIsSendPreparing(false)
       try {
         await promise
+        reconcileStreamEnd(chat.id)
         if (generationEpochRef.current === generationEpoch) {
           refetchChats()
           // Title may finish after done now; pick it up shortly.
@@ -2983,8 +3011,17 @@ export const ChatPage = () => {
             .catch(() => null)
         }
       }
+    } catch (error) {
+      const message =
+        error instanceof ApiError
+          ? error.message
+          : error instanceof Error
+            ? error.message
+            : t("chat_send_failed")
+      toast.error(message)
     } finally {
       composerBusyRef.current = false
+      setIsSendPreparing(false)
       setIsUploadingAttachments(false)
       if (streamCancel && currentCancelRef.current === streamCancel) {
         currentCancelRef.current = null
@@ -3636,6 +3673,7 @@ export const ChatPage = () => {
     currentCancelRef.current = cancel
     try {
       await promise
+      reconcileStreamEnd(activeChat.id)
       if (generationEpochRef.current === generationEpoch) {
         refetchChats()
         window.setTimeout(() => {
@@ -3671,6 +3709,7 @@ export const ChatPage = () => {
     }
   }, [
     activeChat,
+    reconcileStreamEnd,
     editingAttachments,
     uploadAttachmentsForChat,
     stopGeneration,
@@ -3780,6 +3819,7 @@ export const ChatPage = () => {
     currentCancelRef.current = cancel
     try {
       await promise
+      reconcileStreamEnd(chatId)
       if (generationEpochRef.current === generationEpoch) {
         refetchChats()
       }
@@ -3807,6 +3847,7 @@ export const ChatPage = () => {
     }
   }, [
     chatId,
+    reconcileStreamEnd,
     activeChat,
     loadingByChat,
     queryClient,
@@ -4371,6 +4412,7 @@ export const ChatPage = () => {
                     : t("chat_message_placeholder")
                 }
                 loading={currentChatLoading || isUploadingAttachments}
+                sendPending={isSendPreparing || isUploadingAttachments}
                 readOnly={isSharedView}
                 isDragActive={isDragActive}
                 pendingAttachments={pendingAttachments}
@@ -4482,7 +4524,7 @@ export const ChatPage = () => {
                     }
                   />
                 }
-                onSend={sendMessage}
+                onSend={() => void sendMessage()}
                 onStop={stopGeneration}
                 onFilesSelected={handleFilesSelected}
                 onRemoveAttachment={removePendingAttachment}

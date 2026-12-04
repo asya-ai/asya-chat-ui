@@ -54,6 +54,10 @@ def _function_declaration_for_tool(tool: ChatToolSpec) -> types.FunctionDeclarat
     )
 
 
+# Models that rejected ThinkingConfig(include_thoughts=True) in this process.
+_NO_THOUGHTS_MODELS: set[str] = set()
+
+
 class GeminiProvider:
     def __init__(
         self,
@@ -391,16 +395,22 @@ class GeminiProvider:
         system_instruction: str | None = None,
         cache_config: types.GenerateContentConfig | None = None,
         tools: list | None = None,
+        include_thoughts: bool = False,
     ) -> types.GenerateContentConfig | None:
         cached_content = (
             getattr(cache_config, "cached_content", None) if cache_config else None
         )
+        thinking = (
+            types.ThinkingConfig(include_thoughts=True) if include_thoughts else None
+        )
         if cached_content:
             # Mutually exclusive with tools/system_instruction on the request.
-            return types.GenerateContentConfig(cached_content=cached_content)
-        if not system_instruction and not tools:
+            return types.GenerateContentConfig(
+                cached_content=cached_content, thinking_config=thinking
+            )
+        if not system_instruction and not tools and thinking is None:
             return None
-        config = types.GenerateContentConfig()
+        config = types.GenerateContentConfig(thinking_config=thinking)
         if system_instruction:
             config.system_instruction = system_instruction
         if tools:
@@ -551,10 +561,14 @@ class GeminiProvider:
             system_instruction=system_instruction,
             tools=tools,
         )
+        # Stream thought summaries so the UI shows progress during thinking
+        # (otherwise nothing arrives until the first answer token).
+        include_thoughts = model not in _NO_THOUGHTS_MODELS
         config = self._build_config(
             system_instruction=system_instruction,
             cache_config=cache_config,
             tools=tools,
+            include_thoughts=include_thoughts,
         )
         try:
             stream = await self.client.aio.models.generate_content_stream(
@@ -566,6 +580,18 @@ class GeminiProvider:
                 yield chunk
             return
         except Exception as exc:
+            if include_thoughts and "think" in str(exc).lower():
+                # Model without thinking support: remember and retry plainly.
+                _NO_THOUGHTS_MODELS.add(model)
+                self.logger.info("Gemini model %s rejected thinking_config; disabled", model)
+                async for chunk in self._generate_content_stream_with_cache_fallback(
+                    model=model,
+                    contents=contents,
+                    system_instruction=system_instruction,
+                    tools=tools,
+                ):
+                    yield chunk
+                return
             if not (cache_config and getattr(cache_config, "cached_content", None)):
                 raise
             self.logger.error(
