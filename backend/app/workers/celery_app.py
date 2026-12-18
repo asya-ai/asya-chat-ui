@@ -70,6 +70,10 @@ celery_app.conf.update(
             "task": "chatui.compact_generation_events_backlog",
             "schedule": 60 * 10,
         },
+        "refresh-model-capabilities-daily": {
+            "task": "chatui.refresh_model_capabilities",
+            "schedule": 60 * 60 * 24,
+        },
         "cleanup-retained-data-daily": {
             "task": "chatui.cleanup_retained_data",
             "schedule": 60 * 60 * 24,

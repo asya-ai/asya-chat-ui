@@ -4,7 +4,7 @@ import io
 
 from PIL import Image
 
-from app.services.image_normalize import normalize_image_attachment
+from app.services.image_normalize import fit_image_for_vision, normalize_image_attachment
 
 
 def _png_bytes() -> bytes:
@@ -47,6 +47,21 @@ def test_converts_by_extension_when_mime_missing() -> None:
     assert name == "photo.jpg"
     assert ctype == "image/jpeg"
     assert data[:2] == b"\xff\xd8"
+
+
+def test_fit_image_for_vision_passes_small_png() -> None:
+    png = _png_bytes()
+    fitted = fit_image_for_vision("render.png", "image/png", png)
+    assert fitted is not None
+    name, ctype, data, resized = fitted
+    assert name == "render.png"
+    assert ctype == "image/png"
+    assert data == png
+    assert resized is False
+
+
+def test_fit_image_for_vision_ignores_non_images() -> None:
+    assert fit_image_for_vision("notes.txt", "text/plain", b"hello") is None
 
 
 def test_leaves_non_images_alone() -> None:

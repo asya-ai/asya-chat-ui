@@ -739,29 +739,38 @@ def _response_payload_from_completion(
     return response_payload.model_dump(mode="json")
 
 
-def resolve_model(session: Session, model_ref: str) -> ChatModel:
-    model = None
+def resolve_model(
+    session: Session, model_ref: str, allowed_ids: set[UUID] | None = None
+) -> ChatModel:
+    """Resolve an active model by UUID, model_name or display_name.
+
+    Inactive rows are deleted models and are ignored. Names are not unique,
+    so if several active rows match, prefer one allowed for the caller.
+    """
     try:
         model_uuid = UUID(model_ref)
-        model = session.exec(select(ChatModel).where(ChatModel.id == model_uuid)).first()
     except ValueError:
-        model = None
-
-    if not model:
+        model_uuid = None
+    if model_uuid is not None:
         model = session.exec(
-            select(ChatModel).where(ChatModel.model_name == model_ref)
+            select(ChatModel).where(ChatModel.id == model_uuid, ChatModel.is_active == True)
         ).first()
+        if model:
+            return model
 
-    if not model:
-        model = session.exec(
-            select(ChatModel).where(ChatModel.display_name == model_ref)
-        ).first()
+    for column in (ChatModel.model_name, ChatModel.display_name):
+        candidates = session.exec(
+            select(ChatModel).where(column == model_ref, ChatModel.is_active == True)
+        ).all()
+        if not candidates:
+            continue
+        if allowed_ids is not None:
+            candidates = [m for m in candidates if m.id in allowed_ids] or candidates
+        return candidates[0]
 
-    if not model:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Model not found"
-        )
-    return model
+    raise HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND, detail="Model not found"
+    )
 
 
 @router.get("/models", response_model=ModelListResponse)
@@ -794,8 +803,9 @@ def get_model(
     session: Session = Depends(get_db),
     auth: AuthContext = Depends(get_auth_context),
 ) -> ModelListItem:
-    model = resolve_model(session, model_id)
-    if model.id not in allowed_model_ids(session, auth.org_id, auth.user.id):
+    allowed_ids = allowed_model_ids(session, auth.org_id, auth.user.id)
+    model = resolve_model(session, model_id, allowed_ids)
+    if model.id not in allowed_ids:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Model is not enabled for this organization",
@@ -853,8 +863,9 @@ async def chat_completions(
         )
 
     org_id = auth.org_id
-    model = resolve_model(session, payload.model)
-    if model.id not in allowed_model_ids(session, org_id, auth.user.id):
+    allowed_ids = allowed_model_ids(session, org_id, auth.user.id)
+    model = resolve_model(session, payload.model, allowed_ids)
+    if model.id not in allowed_ids:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Model is not enabled for this organization",
@@ -1126,8 +1137,9 @@ async def create_response(
     session: Session = Depends(get_db),
     auth: AuthContext = Depends(get_auth_context),
 ) -> Any:
-    model = resolve_model(session, payload.model)
-    if model.id not in allowed_model_ids(session, auth.org_id, auth.user.id):
+    allowed_ids = allowed_model_ids(session, auth.org_id, auth.user.id)
+    model = resolve_model(session, payload.model, allowed_ids)
+    if model.id not in allowed_ids:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Model is not enabled for this organization",

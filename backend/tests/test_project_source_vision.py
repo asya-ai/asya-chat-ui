@@ -83,7 +83,7 @@ def test_read_project_source_attaches_image_bytes(tmp_path, monkeypatch) -> None
     session.commit()
     session.refresh(source)
 
-    result = __import__("asyncio").get_event_loop().run_until_complete(
+    result = __import__("asyncio").run(
         read_project_source(
             AgentToolContext(session=session, agent_id=agent.id, user_id=owner.id),
             source_id=1,
@@ -117,5 +117,6 @@ def test_vision_parts_helper() -> None:
     )
     assert len(parts) == 2
     assert parts[0]["type"] == "text"
+    assert parts[0]["text"] == "[Image for vision: a.png]"
     assert parts[1]["type"] == "image_url"
     assert parts[1]["image_url"]["url"] == "data:image/png;base64,abc"

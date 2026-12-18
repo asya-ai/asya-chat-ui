@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 import base64
 import os
 import stat
@@ -81,10 +83,6 @@ def test_validate_imports_allows_scientific_and_document_stack() -> None:
                 "import networkx",
                 "import xarray",
                 "import polars",
-                "import torch",
-                "import tensorflow",
-                "import qiskit",
-                "import rdkit",
                 "import math",
                 "import statistics",
                 "import json",
@@ -428,3 +426,9 @@ def test_write_and_sync_cowork_workspace(tmp_path) -> None:
         session.refresh(doc)
         assert doc.content == "a,b\n1,2\n3,4\n"
         assert doc.version == 2
+
+
+@pytest.mark.parametrize("module", ["torch", "tensorflow", "qiskit", "rdkit"])
+def test_validate_imports_rejects_heavy_ml_packages(module: str) -> None:
+    with pytest.raises(ValueError, match=f"Import not allowed: {module}"):
+        _validate_imports(f"import {module}")

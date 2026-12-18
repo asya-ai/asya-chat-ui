@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import io
+import json
+
 import pytest
+from PIL import Image
 
 from app.services.integrations.google_mcp_embed import (
     _BearerToolsetMiddleware,
@@ -114,6 +118,64 @@ async def test_write_tools_present_per_toolset() -> None:
                 assert name.startswith(f"{toolset}_"), name
         finally:
             _toolsets.reset(token)
+
+
+def _png_bytes() -> bytes:
+    image = Image.new("RGB", (4, 4), color=(12, 34, 56))
+    out = io.BytesIO()
+    image.save(out, format="PNG")
+    return out.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_drive_export_image_is_vision_content(monkeypatch: pytest.MonkeyPatch) -> None:
+    png = _png_bytes()
+
+    async def fake_meta(*_args, **_kwargs):
+        return {"id": "f1", "name": "render.png", "mimeType": "image/png"}
+
+    async def fake_download(_url, *, params=None):
+        return "image/png", png
+
+    monkeypatch.setattr(
+        "app.services.integrations.google_mcp_embed._google_request", fake_meta
+    )
+    monkeypatch.setattr(
+        "app.services.integrations.google_mcp_embed._google_download", fake_download
+    )
+    server = _build_server()
+    result = await server.call_tool("drive_export_file", {"file_id": "f1"})
+    texts = [block.text for block in result.content if block.type == "text"]
+    images = [block for block in result.content if block.type == "image"]
+    assert len(texts) == 1
+    payload = json.loads(texts[0])
+    assert payload["vision_attached"] is True
+    assert payload["file"]["name"] == "render.png"
+    assert "base64" not in texts[0]
+    assert len(images) == 1
+    assert images[0].mime_type == "image/png"
+
+
+@pytest.mark.asyncio
+async def test_drive_export_text_stays_text(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_meta(*_args, **_kwargs):
+        return {"id": "d1", "name": "notes.txt", "mimeType": "text/plain"}
+
+    async def fake_download(_url, *, params=None):
+        return "text/plain", b"hello from drive"
+
+    monkeypatch.setattr(
+        "app.services.integrations.google_mcp_embed._google_request", fake_meta
+    )
+    monkeypatch.setattr(
+        "app.services.integrations.google_mcp_embed._google_download", fake_download
+    )
+    server = _build_server()
+    result = await server.call_tool("drive_export_file", {"file_id": "d1"})
+    assert [block.type for block in result.content] == ["text"]
+    payload = json.loads(result.content[0].text)
+    assert payload["content"]["text"] == "hello from drive"
+    assert payload["content"]["base64"] is None
 
 
 def test_google_sheets_scopes_include_write() -> None:

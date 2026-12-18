@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 
-from sqlmodel import Session
+from sqlmodel import Session, select
 
 from app.models import ChatModel
 
@@ -15,7 +15,7 @@ _NON_CHAT_MODEL = re.compile(
     re.IGNORECASE,
 )
 _IMAGE_OUTPUT_MODEL = re.compile(
-    r"(dall-e|gpt-image|imagen|stable-diffusion|flux|midjourney)",
+    r"(dall-e|gpt-image|imagen|stable-diffusion|flux|midjourney|nano-banana)",
     re.IGNORECASE,
 )
 _IMAGE_INPUT_PROVIDERS = frozenset({"openai", "azure", "gemini", "vertex", "openrouter"})
@@ -138,16 +138,15 @@ def lookup_suggested_capabilities(
     return None, None, None
 
 
-def _resolve_without_suggestions(
-    provider: str,
-    model_name: str,
-) -> tuple[bool, bool, int | None]:
-    inferred_input, inferred_output = infer_capabilities_for_model(provider, model_name)
+def _catalog_capabilities(
+    provider: str, model_name: str, *, fetch: bool
+) -> tuple[bool | None, bool | None]:
+    from app.services.model_catalog import lookup_catalog_capabilities
 
-    final_input = inferred_input if inferred_input is not None else False
-    final_output = inferred_output if inferred_output is not None else False
-
-    return final_input, final_output, None
+    caps = lookup_catalog_capabilities(provider, model_name, fetch=fetch)
+    if caps is None:
+        return None, None
+    return caps.image_input, caps.image_output
 
 
 def resolve_capabilities_for_storage(
@@ -155,52 +154,82 @@ def resolve_capabilities_for_storage(
     model_name: str,
     *,
     use_suggestions: bool = False,
+    fetch_catalog: bool = False,
 ) -> tuple[bool, bool, int | None]:
-    if not use_suggestions:
-        return _resolve_without_suggestions(provider, model_name)
+    """Image input/output (+ context length) for a model.
 
-    suggested_input, suggested_output, suggested_context = lookup_suggested_capabilities(
-        provider, model_name
+    Priority per field: open model catalogs (LiteLLM, OpenRouter, models.dev),
+    then provider suggestions (optional), then name heuristics.
+    ``fetch_catalog=False`` uses only already-downloaded catalog data.
+    """
+    catalog_input, catalog_output = _catalog_capabilities(
+        provider, model_name, fetch=fetch_catalog
     )
+    suggested_input = suggested_output = suggested_context = None
+    if use_suggestions:
+        suggested_input, suggested_output, suggested_context = lookup_suggested_capabilities(
+            provider, model_name
+        )
     inferred_input, inferred_output = infer_capabilities_for_model(provider, model_name)
 
-    final_input = suggested_input if suggested_input is not None else inferred_input
-    final_output = suggested_output if suggested_output is not None else inferred_output
+    def _first(*values: bool | None) -> bool:
+        for value in values:
+            if value is not None:
+                return value
+        return False
 
-    if final_input is None:
-        final_input = False
-    if final_output is None:
-        final_output = False
-
-    return final_input, final_output, suggested_context
-
-
-def _apply_missing_capabilities(model: ChatModel) -> bool:
-    resolved_input, resolved_output, resolved_context = resolve_capabilities_for_storage(
-        model.provider,
-        model.model_name,
-        use_suggestions=False,
+    return (
+        _first(catalog_input, suggested_input, inferred_input),
+        _first(catalog_output, suggested_output, inferred_output),
+        suggested_context,
     )
+
+
+def _apply_missing_capabilities(model: ChatModel, *, fetch_catalog: bool = False) -> bool:
     changed = False
-    if model.supports_image_input is None or (
-        model.supports_image_input is False and resolved_input is True
-    ):
-        if model.supports_image_input != resolved_input:
-            model.supports_image_input = resolved_input
-            changed = True
-    if model.supports_image_output is None or (
-        model.supports_image_output is False and resolved_output is True
-    ):
-        if model.supports_image_output != resolved_output:
-            model.supports_image_output = resolved_output
-            changed = True
-    if model.context_length is None and resolved_context is not None:
-        model.context_length = resolved_context
-        changed = True
+    if not model.capabilities_overridden:
+        catalog_input, catalog_output = _catalog_capabilities(
+            model.provider, model.model_name, fetch=fetch_catalog
+        )
+        resolved_input, resolved_output, _ = resolve_capabilities_for_storage(
+            model.provider, model.model_name, fetch_catalog=False
+        )
+        # A catalog answer is authoritative in both directions; heuristics only
+        # fill blanks or upgrade False -> True.
+        for field, catalog_value, resolved_value in (
+            ("supports_image_input", catalog_input, resolved_input),
+            ("supports_image_output", catalog_output, resolved_output),
+        ):
+            current = getattr(model, field)
+            if catalog_value is not None:
+                target = catalog_value
+            elif current is None or (current is False and resolved_value is True):
+                target = resolved_value
+            else:
+                continue
+            if current != target:
+                setattr(model, field, target)
+                changed = True
     inferred_responses = infer_uses_responses_api(model.provider, model.model_name)
     if model.uses_responses_api is None and inferred_responses is not None:
         model.uses_responses_api = inferred_responses
         changed = True
+    return changed
+
+
+def refresh_models_capabilities_from_catalog(session: Session) -> int:
+    """Download catalogs and re-resolve every non-overridden model. Returns models changed."""
+    from app.services.model_catalog import refresh_catalog
+
+    refresh_catalog(force=True)
+    models = session.exec(select(ChatModel)).all()
+    changed = 0
+    for model in models:
+        if _apply_missing_capabilities(model):
+            session.add(model)
+            changed += 1
+    if changed:
+        session.commit()
     return changed
 
 

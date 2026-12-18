@@ -195,7 +195,9 @@ export const OrgPage = () => {
       name.includes("image") ||
       name.includes("dall-e") ||
       name.includes("gpt-image") ||
-      name.includes("imagen")
+      name.includes("imagen") ||
+      name.includes("nano-banana") ||
+      name.includes("nano banana")
     )
   }
 
@@ -720,6 +722,26 @@ export const OrgPage = () => {
     setModels((prev) =>
       prev.map((model) =>
         model.id === modelId ? { ...model, reasoning_effort: updated.reasoning_effort } : model
+      )
+    )
+  }
+
+  const updateImageCapability = async (
+    modelId: string,
+    field: "supports_image_input" | "supports_image_output",
+    value: boolean
+  ) => {
+    const updated = await modelApi.update(modelId, { [field]: value })
+    patchModelInCache(queryClient, updated)
+    setModels((prev) =>
+      prev.map((model) =>
+        model.id === modelId
+          ? {
+              ...model,
+              supports_image_input: updated.supports_image_input,
+              supports_image_output: updated.supports_image_output,
+            }
+          : model
       )
     )
   }
@@ -1961,6 +1983,42 @@ export const OrgPage = () => {
                                   ))}
                                 </SelectContent>
                               </Select>
+                              <label
+                                className="flex items-center gap-1 text-xs whitespace-nowrap"
+                                title={t("org_model_image_input_hint")}
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="h-4 w-4"
+                                  checked={model.supports_image_input === true}
+                                  onChange={(event) =>
+                                    updateImageCapability(
+                                      model.id,
+                                      "supports_image_input",
+                                      event.target.checked
+                                    )
+                                  }
+                                />
+                                {t("org_model_image_input")}
+                              </label>
+                              <label
+                                className="flex items-center gap-1 text-xs whitespace-nowrap"
+                                title={t("org_model_image_output_hint")}
+                              >
+                                <input
+                                  type="checkbox"
+                                  className="h-4 w-4"
+                                  checked={model.supports_image_output === true}
+                                  onChange={(event) =>
+                                    updateImageCapability(
+                                      model.id,
+                                      "supports_image_output",
+                                      event.target.checked
+                                    )
+                                  }
+                                />
+                                {t("org_model_image_output")}
+                              </label>
                               <Select
                                 value={model.reasoning_effort ?? "none"}
                                 onValueChange={(value) => updateReasoningEffort(model.id, value)}

@@ -100,16 +100,19 @@ def persist_tool_attachment_dicts(
             continue
         if len(data) > settings.attachments_max_file_bytes:
             continue
-        attachments.append(
-            persist_attachment_bytes(
-                session,
-                chat_id=chat_id,
-                message_id=message_id,
-                file_name=str(item.get("file_name") or "attachment"),
-                content_type=str(item.get("content_type") or "application/octet-stream"),
-                data=data,
-            )
+        attachment = persist_attachment_bytes(
+            session,
+            chat_id=chat_id,
+            message_id=message_id,
+            file_name=str(item.get("file_name") or "attachment"),
+            content_type=str(item.get("content_type") or "application/octet-stream"),
+            data=data,
         )
+        signature = item.get("thought_signature")
+        if isinstance(signature, str) and signature:
+            attachment.thought_signature = signature
+            session.add(attachment)
+        attachments.append(attachment)
     if attachments:
         session.commit()
     return attachments

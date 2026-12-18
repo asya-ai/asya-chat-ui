@@ -292,8 +292,14 @@ def _strip_inline_attachment_data(value: Any) -> Any:
     return value
 
 
+def _is_vision_only(tool_output: Any) -> bool:
+    return isinstance(tool_output, dict) and bool(tool_output.get("vision_attached"))
+
+
 def _vision_parts_from_tool_attachments(
     attachments: list[dict] | None,
+    *,
+    label: str = "Image for vision",
 ) -> list[dict[str, Any]]:
     """Build multimodal image_url parts from tool result attachments (no base64 in tool JSON)."""
     parts: list[dict[str, Any]] = []
@@ -308,7 +314,7 @@ def _vision_parts_from_tool_attachments(
         parts.append(
             {
                 "type": "text",
-                "text": f"[Project image for vision: {file_name}]",
+                "text": f"[{label}: {file_name}]",
             }
         )
         parts.append(
@@ -1327,13 +1333,9 @@ async def run_agentic_loop_langchain(
                     key = feature_key_for_tool(str(call.name or ""))
                     if key:
                         feature_events.append(key)
-            # Project-image vision bytes are injected into messages only — do not
-            # persist them as new chat attachments.
-            if result.attachments and not (
-                call.name == "read_project_source"
-                and isinstance(tool_output, dict)
-                and tool_output.get("vision_attached")
-            ):
+            # Vision bytes are injected into the next turn only — do not persist
+            # them as new chat attachments.
+            if result.attachments and not _is_vision_only(tool_output):
                 attachments.extend(result.attachments)
             if extra_model_usage:
                 image_usages.append(extra_model_usage)
@@ -1415,14 +1417,16 @@ async def run_agentic_loop_langchain(
                     ),
                 }
             )
-            # Project image reads: attach bytes as vision input for the next turn.
-            if (
-                supports_image_input
-                and call.name == "read_project_source"
-                and isinstance(tool_output, dict)
-                and tool_output.get("vision_attached")
-            ):
-                vision_parts = _vision_parts_from_tool_attachments(result.attachments)
+            # Attach image bytes as vision input for the next turn.
+            if supports_image_input and _is_vision_only(tool_output):
+                label = (
+                    "Project image for vision"
+                    if call.name == "read_project_source"
+                    else "Image for vision"
+                )
+                vision_parts = _vision_parts_from_tool_attachments(
+                    result.attachments, label=label
+                )
                 if vision_parts:
                     messages.append({"role": "user", "content": vision_parts})
 

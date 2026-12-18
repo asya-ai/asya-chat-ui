@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import re
+
 from dataclasses import dataclass
 import base64
 import io
@@ -527,12 +530,10 @@ async def generate_image(
         finally:
             await client.close()
 
-    if model.provider == "gemini":
-        provider_config = require_provider_enabled(session, context.org_id, model.provider)
-        creds = resolve_effective_credentials(session, model.provider, provider_config)
-        client = genai.Client(api_key=creds.api_key)
+    if model.provider in _GENAI_IMAGE_PROVIDERS:
+        client, model_name = _genai_image_client(session, context.org_id, model)
         response = client.models.generate_content(
-            model=model.model_name,
+            model=model_name,
             contents=[{"role": "user", "parts": [{"text": prompt}]}],
             config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
         )
@@ -799,10 +800,8 @@ async def edit_image(
         finally:
             await client.close()
 
-    if model.provider == "gemini":
-        provider_config = require_provider_enabled(session, context.org_id, model.provider)
-        creds = resolve_effective_credentials(session, model.provider, provider_config)
-        client = genai.Client(api_key=creds.api_key)
+    if model.provider in _GENAI_IMAGE_PROVIDERS:
+        client, model_name = _genai_image_client(session, context.org_id, model)
         mime_type = image_content_type or "image/png"
         parts: list[dict[str, Any]] = [{"text": edit_prompt}]
         for ref_name, ref_type, ref_b64 in reference_payloads:
@@ -825,7 +824,7 @@ async def edit_image(
             }
         )
         response = client.models.generate_content(
-            model=model.model_name,
+            model=model_name,
             contents=[{"role": "user", "parts": parts}],
             config=types.GenerateContentConfig(response_modalities=["IMAGE"]),
         )
@@ -889,6 +888,290 @@ async def _build_image_result(
             }
         ],
     )
+
+
+
+_GENAI_IMAGE_PROVIDERS = frozenset({"gemini", "vertex"})
+
+
+def _genai_image_client(session: Session, org_id: str, model: ChatModel) -> tuple[Any, str]:
+    """google-genai client + resolved model name for Gemini API or Vertex AI image models."""
+    provider_config = require_provider_enabled(session, org_id, model.provider)
+    creds = resolve_effective_credentials(session, model.provider, provider_config)
+    if model.provider == "vertex":
+        from app.services.providers.vertex_config import normalize_vertex_model_name
+        from app.services.providers.vertex_provider import VertexProvider
+
+        vertex = VertexProvider(api_key=creds.api_key, config=creds.config)
+        return vertex.client, normalize_vertex_model_name(model.model_name)
+    return genai.Client(api_key=creds.api_key), model.model_name
+
+# Newest images sent back to a conversational image model (older ones become text notes).
+_CONVERSATION_IMAGE_LIMIT = 8
+# https://ai.google.dev/gemini-api/docs/thought-signatures (history without signatures)
+_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+_IMAGE_CONVERSATION_INSTRUCTION = (
+    "You are an image generation and editing assistant in a chat. When the user asks to "
+    "change an existing image, edit that exact image: keep its composition, subject, "
+    "background, lighting and style unchanged except for the requested change. Resolve "
+    "which image is meant from the conversation (\"it\", \"the original\", \"the first "
+    "one\"). Answer plain questions in text without generating an image."
+)
+
+
+def _conversation_images(
+    history: list[ChatMessage],
+    attachments_by_message: dict[Any, list[ChatMessageAttachment]],
+    image_limit: int,
+) -> list[ChatMessageAttachment]:
+    """Newest ``image_limit`` chat images, in chronological order."""
+    images = [
+        attachment
+        for message in history
+        if message.role in {"user", "assistant"}
+        for attachment in attachments_by_message.get(message.id, [])
+        if (attachment.content_type or "").startswith("image/")
+    ]
+    return images[-image_limit:] if image_limit > 0 else []
+
+
+def build_gemini_image_conversation(
+    history: list[ChatMessage],
+    attachments_by_message: dict[Any, list[ChatMessageAttachment]],
+    *,
+    image_limit: int = _CONVERSATION_IMAGE_LIMIT,
+    label_images: bool = False,
+    replay_signatures: bool = True,
+) -> list[dict[str, Any]]:
+    """Chat history as google-genai contents, keeping the newest images inline.
+
+    ``label_images`` prefixes each inline image with "[Image N]" (N matches
+    ``_conversation_images`` order) so a resolver can point at one.
+    ``replay_signatures=False`` sends the bypass instead of stored signatures; use it
+    when the request goes to a different model (signatures are model-specific).
+    """
+    inline_images = _conversation_images(history, attachments_by_message, image_limit)
+    image_numbers = {attachment.id: index + 1 for index, attachment in enumerate(inline_images)}
+
+    contents: list[dict[str, Any]] = []
+    for message in history:
+        if message.role not in {"user", "assistant"}:
+            continue
+        role = "model" if message.role == "assistant" else "user"
+        parts: list[dict[str, Any]] = []
+        for attachment in attachments_by_message.get(message.id, []):
+            if not (attachment.content_type or "").startswith("image/"):
+                parts.append({"text": f"[Attached file: {attachment.file_name}]"})
+                continue
+            data_base64 = None
+            mime_type = attachment.content_type or "image/png"
+            if attachment.id in image_numbers:
+                data_base64, mime_type = _attachment_to_base64(attachment)
+            if data_base64:
+                if label_images:
+                    parts.append({"text": f"[Image {image_numbers[attachment.id]}]"})
+                part: dict[str, Any] = {
+                    "inline_data": {"mime_type": mime_type, "data": data_base64}
+                }
+                if role == "model":
+                    # Model images must carry their thought signature. Images made before
+                    # we stored it (or by another model) use Google's documented bypass.
+                    # Stored signatures are base64 of the SDK's bytes; the bypass value
+                    # is passed as the literal string (verified against Vertex).
+                    part["thought_signature"] = (
+                        base64.b64decode(attachment.thought_signature)
+                        if attachment.thought_signature and replay_signatures
+                        else _SKIP_THOUGHT_SIGNATURE
+                    )
+                parts.append(part)
+            else:
+                parts.append({"text": f"[Earlier image: {attachment.file_name}]"})
+        text = (message.content or "").strip()
+        if text and not (message.role == "assistant" and message.status == "failed"):
+            parts.append({"text": text})
+        if not parts:
+            continue
+        # Gemini requires alternating roles; merge consecutive same-role turns.
+        if contents and contents[-1]["role"] == role:
+            contents[-1]["parts"].extend(parts)
+        else:
+            contents.append({"role": role, "parts": parts})
+    while contents and contents[0]["role"] != "user":
+        contents.pop(0)
+    return contents
+
+
+_EDIT_TARGET_PROMPT = (
+    "Do not answer the request above. Instead decide: does the user's latest message ask "
+    "to change, edit or build on an existing image from this conversation? If yes, reply "
+    "with only that image's number (from the [Image N] labels). If they want a brand new "
+    "image or are not asking for an image change, reply with only 0."
+)
+
+
+def _parse_image_number(text: str, image_count: int) -> int | None:
+    match = re.search(r"\d+", text or "")
+    if not match:
+        return None
+    number = int(match.group(0))
+    return number if 1 <= number <= image_count else None
+
+
+async def resolve_edit_target(
+    client: Any,
+    model_name: str,
+    history: list[ChatMessage],
+    attachments_by_message: dict[Any, list[ChatMessageAttachment]],
+    *,
+    image_limit: int = _CONVERSATION_IMAGE_LIMIT,
+) -> ChatMessageAttachment | None:
+    """Which earlier chat image the latest request edits (None = new image / no edit).
+
+    Image models edit faithfully only when the target image is in the current turn, so
+    the target is resolved first (text-only call) and then re-attached.
+    """
+    latest_user = next((m for m in reversed(history) if m.role == "user"), None)
+    if latest_user is None:
+        return None
+    if any(
+        (a.content_type or "").startswith("image/")
+        for a in attachments_by_message.get(latest_user.id, [])
+    ):
+        return None  # New uploads are already in the current turn.
+    images = _conversation_images(history, attachments_by_message, image_limit)
+    if not images:
+        return None
+    contents = build_gemini_image_conversation(
+        history,
+        attachments_by_message,
+        image_limit=image_limit,
+        label_images=True,
+        replay_signatures=False,
+    )
+    if not contents or contents[-1]["role"] != "user":
+        return None
+    contents[-1]["parts"].append({"text": _EDIT_TARGET_PROMPT})
+    try:
+        response = await asyncio.to_thread(
+            client.models.generate_content,
+            model=model_name,
+            contents=contents,
+            config=types.GenerateContentConfig(),
+        )
+    except Exception:  # noqa: BLE001 - fall back to plain conversation
+        logger.warning("Edit target resolution failed", exc_info=True)
+        return None
+    text = "".join(
+        part.text
+        for candidate in getattr(response, "candidates", []) or []
+        for part in (getattr(getattr(candidate, "content", None), "parts", None) or [])
+        if getattr(part, "text", None) and not getattr(part, "thought", False)
+    )
+    number = _parse_image_number(text, len(images))
+    logger.info("Edit target resolved answer=%r image=%s of %s", text[:20], number, len(images))
+    return images[number - 1] if number else None
+
+
+def _edit_resolver_model_name(session: Session, model: ChatModel) -> str | None:
+    """Fast vision text model on the same provider (image models can't answer text-only)."""
+    candidates = session.exec(
+        select(ChatModel)
+        .where(ChatModel.provider == model.provider)
+        .where(ChatModel.is_active.is_(True))
+        .where(ChatModel.supports_image_input.is_(True))
+    ).all()
+    text_models = [c for c in candidates if c.supports_image_output is not True]
+    if not text_models:
+        return None
+
+    def rank(candidate: ChatModel) -> tuple[int, str]:
+        name = (candidate.model_name or "").lower()
+        return (0 if "flash-lite" in name else 1 if "flash" in name else 2, name)
+
+    chosen = sorted(text_models, key=rank)[0]
+    if model.provider == "vertex":
+        from app.services.providers.vertex_config import normalize_vertex_model_name
+
+        return normalize_vertex_model_name(chosen.model_name)
+    return chosen.model_name
+
+
+async def converse_with_image_model(
+    context: ImageToolContext,
+    *,
+    model: ChatModel,
+    history: list[ChatMessage],
+    attachments_by_message: dict[Any, list[ChatMessageAttachment]],
+) -> ToolResult:
+    """One conversational turn with a Gemini/Vertex image model (text and/or images out)."""
+    client, model_name = _genai_image_client(context.session, context.org_id, model)
+    contents = build_gemini_image_conversation(history, attachments_by_message)
+    resolver_model = _edit_resolver_model_name(context.session, model)
+    target = (
+        await resolve_edit_target(client, resolver_model, history, attachments_by_message)
+        if resolver_model
+        else None
+    )
+    if target is not None and contents and contents[-1]["role"] == "user":
+        data_base64, mime_type = _attachment_to_base64(target)
+        if data_base64:
+            contents[-1]["parts"].extend(
+                [
+                    {"text": "Image to edit:"},
+                    {"inline_data": {"mime_type": mime_type, "data": data_base64}},
+                ]
+            )
+    logger.info(
+        "Image model conversation provider=%s model=%s turns=%s edit_target=%s",
+        model.provider,
+        model_name,
+        len(contents),
+        target.id if target is not None else None,
+    )
+    response = await asyncio.to_thread(
+        client.models.generate_content,
+        model=model_name,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_modalities=["TEXT", "IMAGE"],
+            system_instruction=_IMAGE_CONVERSATION_INSTRUCTION,
+        ),
+    )
+    usage = _usage_from_gemini_response(response)
+    texts: list[str] = []
+    attachments: list[dict[str, Any]] = []
+    for candidate in getattr(response, "candidates", []) or []:
+        content = getattr(candidate, "content", None)
+        for part in getattr(content, "parts", []) or []:
+            if getattr(part, "thought", False):
+                continue
+            inline_data = getattr(part, "inline_data", None)
+            if inline_data and getattr(inline_data, "data", None):
+                mime_type = getattr(inline_data, "mime_type", None) or "image/png"
+                data_base64 = inline_data.data
+                if isinstance(data_base64, (bytes, bytearray)):
+                    data_base64 = base64.b64encode(data_base64).decode("ascii")
+                item = {
+                    "file_name": _new_generated_image_filename(content_type=mime_type),
+                    "content_type": mime_type,
+                    "data_base64": data_base64,
+                }
+                signature = getattr(part, "thought_signature", None)
+                if isinstance(signature, (bytes, bytearray)):
+                    signature = base64.b64encode(signature).decode("ascii")
+                if isinstance(signature, str) and signature:
+                    item["thought_signature"] = signature
+                attachments.append(item)
+            elif getattr(part, "text", None):
+                texts.append(part.text)
+    output: dict[str, Any] = {"model_id": str(model.id), "text": "".join(texts).strip()}
+    if attachments:
+        output["image_count"] = len(attachments)
+        output["image_format"] = attachments[0]["content_type"]
+    _apply_usage_fields(output, usage)
+    if not attachments and not output["text"]:
+        output["error"] = "The image model returned neither text nor an image."
+    return ToolResult(name="generate_image", output=output, attachments=attachments or None)
 
 
 def _extract_gemini_image(

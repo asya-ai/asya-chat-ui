@@ -19,6 +19,7 @@ from urllib.parse import quote, urlparse
 
 import httpx
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.utilities.types import Image as McpImage
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse, Response
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -52,6 +53,7 @@ _MIME_SHEETS = "application/vnd.google-apps.spreadsheet"
 _MIME_SLIDES = "application/vnd.google-apps.presentation"
 _MIME_FOLDER = "application/vnd.google-apps.folder"
 _EXPORT_MAX_CHARS = 80_000
+_BINARY_PREVIEW_BYTES = 48_000
 
 
 def _gmail_raw_message(
@@ -165,22 +167,7 @@ async def _google_request(
     if not response.content:
         return {}
     if as_bytes:
-        raw = response.content
-        ctype = response.headers.get("content-type", "")
-        text: str | None = None
-        if "text/" in ctype or "json" in ctype or "xml" in ctype:
-            text = raw.decode("utf-8", errors="replace")
-            if len(text) > _EXPORT_MAX_CHARS:
-                text = text[:_EXPORT_MAX_CHARS] + "\n…[truncated]"
-        return {
-            "contentType": ctype,
-            "size": len(raw),
-            "text": text,
-            "base64": base64.b64encode(raw[: min(len(raw), 48_000)]).decode("ascii")
-            if text is None
-            else None,
-            "truncated": len(raw) > 48_000 and text is None,
-        }
+        return _export_body(response.headers.get("content-type", ""), response.content)
     try:
         return response.json()
     except Exception:
@@ -189,6 +176,46 @@ async def _google_request(
 
 def _dumps(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=str)
+
+
+def _export_body(ctype: str, raw: bytes) -> dict[str, Any]:
+    """Text exports stay text. Other binaries get a short base64 preview."""
+    text: str | None = None
+    if "text/" in ctype or "json" in ctype or "xml" in ctype:
+        text = raw.decode("utf-8", errors="replace")
+        if len(text) > _EXPORT_MAX_CHARS:
+            text = text[:_EXPORT_MAX_CHARS] + "\n…[truncated]"
+    return {
+        "contentType": ctype,
+        "size": len(raw),
+        "text": text,
+        "base64": base64.b64encode(raw[: min(len(raw), _BINARY_PREVIEW_BYTES)]).decode(
+            "ascii"
+        )
+        if text is None
+        else None,
+        "truncated": len(raw) > _BINARY_PREVIEW_BYTES and text is None,
+    }
+
+
+async def _google_download(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+) -> tuple[str, bytes]:
+    token = _access_token.get()
+    if not token:
+        raise ValueError("Missing Authorization bearer token")
+    async with httpx.AsyncClient(timeout=60.0) as client:
+        response = await client.get(
+            url,
+            params=params,
+            headers={"Authorization": f"Bearer {token}"},
+        )
+    if response.status_code >= 400:
+        detail = response.text[:800]
+        raise ValueError(f"Google API {response.status_code}: {detail}")
+    return response.headers.get("content-type", ""), response.content or b""
 
 
 def _build_server() -> MCPServer:
@@ -348,7 +375,7 @@ def _build_server() -> MCPServer:
     async def drive_list_files(
         query: str = "", page_size: int = 20
     ) -> str:
-        """List Google Drive files."""
+        """List Google Drive files. Links need sign-in."""
         params: dict[str, Any] = {
             "pageSize": max(1, min(int(page_size or 20), 50)),
             "fields": "files(id,name,mimeType,modifiedTime,webViewLink),nextPageToken",
@@ -458,8 +485,10 @@ def _build_server() -> MCPServer:
     async def drive_export_file(
         file_id: str,
         mime_type: str = "text/plain",
-    ) -> str:
-        """Export a Google Docs/Sheets/Slides file (or download binary)."""
+    ) -> str | McpImage | tuple[str, McpImage]:
+        """Download a Drive file. Images are attached for vision."""
+        from app.services.image_normalize import fit_image_for_vision
+
         fid = file_id.strip()
         if not fid:
             raise ValueError("file_id is required")
@@ -468,23 +497,49 @@ def _build_server() -> MCPServer:
             f"https://www.googleapis.com/drive/v3/files/{fid}",
             params={"fields": "id,name,mimeType"},
         )
-        mime = str((meta or {}).get("mimeType") or "")
+        meta = meta if isinstance(meta, dict) else {}
+        mime = str(meta.get("mimeType") or "")
         export_mime = mime_type.strip() or "text/plain"
+        file_name = str(meta.get("name") or "file")
         if mime.startswith("application/vnd.google-apps."):
-            data = await _google_request(
-                "GET",
+            ctype, raw = await _google_download(
                 f"https://www.googleapis.com/drive/v3/files/{fid}/export",
                 params={"mimeType": export_mime},
-                as_bytes=True,
             )
         else:
-            data = await _google_request(
-                "GET",
+            ctype, raw = await _google_download(
                 f"https://www.googleapis.com/drive/v3/files/{fid}",
                 params={"alt": "media"},
-                as_bytes=True,
             )
-        return _dumps({"file": meta, "content": data})
+        if not raw:
+            return _dumps({"file": meta, "error": "File is empty"})
+        fitted = fit_image_for_vision(file_name, ctype or mime, raw)
+        if fitted is not None:
+            out_name, out_mime, out_bytes, resized = fitted
+            payload: dict[str, Any] = {
+                "file": {**meta, "name": out_name},
+                "vision_attached": True,
+                "contentType": out_mime,
+                "size": len(raw),
+                "message": "Image attached for vision.",
+            }
+            if resized:
+                payload["resized"] = True
+            image_format = out_mime.split("/", 1)[-1]
+            if image_format == "jpg":
+                image_format = "jpeg"
+            return _dumps(payload), McpImage(data=out_bytes, format=image_format)
+        declared = (ctype or mime).split(";", 1)[0].strip().lower()
+        if declared.startswith("image/") and declared != "image/svg+xml":
+            return _dumps(
+                {
+                    "file": meta,
+                    "error": "Image is too large to view",
+                    "contentType": declared,
+                    "size": len(raw),
+                }
+            )
+        return _dumps({"file": meta, "content": _export_body(ctype, raw)})
 
     async def calendar_list_calendars() -> str:
         """List the user's calendars."""
@@ -1542,13 +1597,21 @@ def _build_server() -> MCPServer:
         (gmail_reply_message, "gmail_reply_message", "Reply to a Gmail message"),
         (gmail_trash_message, "gmail_trash_message", "Trash a Gmail message"),
         (gmail_modify_labels, "gmail_modify_labels", "Add/remove Gmail labels"),
-        (drive_list_files, "drive_list_files", "List Drive files"),
+        (
+            drive_list_files,
+            "drive_list_files",
+            "List Drive files. Links need sign-in; use drive_export_file to read one.",
+        ),
         (drive_get_file, "drive_get_file", "Get Drive file metadata"),
         (drive_create_folder, "drive_create_folder", "Create a Drive folder"),
         (drive_move_file, "drive_move_file", "Move a Drive file"),
         (drive_trash_file, "drive_trash_file", "Trash a Drive file"),
         (drive_copy_file, "drive_copy_file", "Copy a Drive file"),
-        (drive_export_file, "drive_export_file", "Export or download a Drive file"),
+        (
+            drive_export_file,
+            "drive_export_file",
+            "Download a Drive file. Images are attached for vision.",
+        ),
         (calendar_list_calendars, "calendar_list_calendars", "List calendars"),
         (calendar_list_events, "calendar_list_events", "List calendar events"),
         (calendar_create_event, "calendar_create_event", "Create a calendar event"),

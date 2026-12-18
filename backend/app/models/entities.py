@@ -185,6 +185,8 @@ class ChatModel(SQLModel, table=True):
     context_length: Optional[int] = Field(default=None)
     supports_image_input: Optional[bool] = Field(default=None)
     supports_image_output: Optional[bool] = Field(default=None)
+    # True once an admin set image capabilities by hand; auto-detection then leaves them alone.
+    capabilities_overridden: bool = Field(default=False)
     # OpenAI: True => use /v1/responses instead of /v1/chat/completions.
     # Learned automatically when chat.completions rejects the model.
     uses_responses_api: Optional[bool] = Field(default=None)
@@ -563,6 +565,8 @@ class ChatMessageAttachment(SQLModel, table=True):
     content_type: str
     file_path: Optional[str] = Field(default=None)
     data_base64: Optional[str] = Field(default=None)
+    # Base64 Gemini thought signature for model-generated images (replayed in history).
+    thought_signature: Optional[str] = Field(default=None)
     created_at: datetime = Field(default_factory=datetime.utcnow, nullable=False)
 
 

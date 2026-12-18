@@ -983,6 +983,8 @@ export const modelApi = {
       reasoning_effort?: string | null
       openrouter_endpoint?: string | null
       cost_tier?: number | null
+      supports_image_input?: boolean | null
+      supports_image_output?: boolean | null
     }
   ) =>
     apiFetch<ChatModel>(`/models/${modelId}`, {

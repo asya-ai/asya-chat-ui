@@ -99,6 +99,8 @@ from app.workers.generation_checkpoint import (
 )
 from app.services.tools.image_tool import (
     ImageToolContext,
+    build_chat_image_catalog,
+    converse_with_image_model,
     edit_image,
     generate_image,
     image_usage_token_fields,
@@ -1228,14 +1230,6 @@ async def _run_generation(task_id: UUID) -> None:
                     if latest_user_message
                     else []
                 )
-                latest_image_attachment = next(
-                    (
-                        item
-                        for item in reversed(latest_user_attachments)
-                        if item.content_type.startswith("image/")
-                    ),
-                    None,
-                )
                 image_prompt = (
                     latest_user_message.content
                     if latest_user_message and latest_user_message.content
@@ -1256,26 +1250,67 @@ async def _run_generation(task_id: UUID) -> None:
                     "activity",
                     {"label": "Generating image", "state": "start"},
                 )
-                if latest_image_attachment:
-                    image_result = await edit_image(
-                        ImageToolContext(
-                            session=session,
-                            org_id=str(chat.org_id),
-                            chat_id=str(chat.id),
-                            user_id=str(chat.user_id),
-                        ),
-                        prompt=image_prompt,
-                        model_override=model,
+                image_context = ImageToolContext(
+                    session=session,
+                    org_id=str(chat.org_id),
+                    chat_id=str(chat.id),
+                    user_id=str(chat.user_id),
+                )
+                if model.provider in {"gemini", "vertex"}:
+                    # Conversational image models resolve "edit it" / "the first one"
+                    # themselves from turns + images, and may answer in text.
+                    image_result = await converse_with_image_model(
+                        image_context,
+                        model=model,
+                        history=list(history),
+                        attachments_by_message=attachments_by_message,
                     )
                 else:
-                    image_result = await generate_image(
-                        ImageToolContext(
-                            session=session, org_id=str(chat.org_id), chat_id=str(chat.id), user_id=str(chat.user_id)
-                        ),
-                        prompt=image_prompt,
-                        model_override=model,
-                    )
+                    # Images APIs take one prompt: edit the newest chat image (latest-turn
+                    # uploads win, extras become references) or generate from scratch.
+                    image_catalog = build_chat_image_catalog(session, str(chat.id))
+                    latest_turn_images = [
+                        entry
+                        for entry in image_catalog
+                        if latest_user_message
+                        and entry.get("message_id") == str(latest_user_message.id)
+                    ]
+                    if latest_turn_images:
+                        edit_base_id = str(latest_turn_images[0]["attachment_id"])
+                        edit_reference_ids = [
+                            str(entry["attachment_id"]) for entry in latest_turn_images[1:]
+                        ]
+                    elif image_catalog:
+                        edit_base_id = str(image_catalog[-1]["attachment_id"])
+                        edit_reference_ids = []
+                    else:
+                        edit_base_id = None
+                        edit_reference_ids = []
+                    if edit_base_id:
+                        image_result = await edit_image(
+                            image_context,
+                            prompt=image_prompt,
+                            image_id=edit_base_id,
+                            reference_image_ids=edit_reference_ids or None,
+                            model_override=model,
+                        )
+                    else:
+                        image_result = await generate_image(
+                            image_context,
+                            prompt=image_prompt,
+                            model_override=model,
+                        )
                 _ensure_task_not_cancelled(session, task.id)
+                image_text = str((image_result.output or {}).get("text") or "").strip()
+                if not image_result.attachments and not image_text:
+                    raise RuntimeError(
+                        str(
+                            (image_result.output or {}).get("error")
+                            or "The image model returned no image."
+                        )
+                    )
+                if image_text:
+                    assistant_message.content = image_text
                 if image_result.attachments:
                     persist_tool_attachment_dicts(
                         session,
@@ -1325,6 +1360,10 @@ async def _run_generation(task_id: UUID) -> None:
                 task.status = GenerationStatus.completed
                 task.completed_at = completed_at
                 session.commit()
+                if image_text:
+                    _append_event(
+                        session, task.id, sequence_ref, "delta", {"delta": image_text}
+                    )
                 _append_event(
                     session,
                     task.id,
@@ -1333,7 +1372,7 @@ async def _run_generation(task_id: UUID) -> None:
                     {
                         "done": True,
                         "message_id": str(assistant_message.id),
-                        "content": "",
+                        "content": image_text,
                         "model_name": model.display_name,
                         "model_id": str(model.id),
                         "attachments": image_result.attachments or [],
@@ -2261,6 +2300,17 @@ def requeue_interrupted_generation_tasks(
                 "Failed to enqueue resumed generation task_id=%s", task_id
             )
     return {"requeued": len(requeued_ids)}
+
+
+@celery_app.task(name="chatui.refresh_model_capabilities")
+def refresh_model_capabilities() -> int:
+    """Re-read image capabilities from open model catalogs for non-overridden models."""
+    from app.services.model_capabilities import refresh_models_capabilities_from_catalog
+
+    with Session(engine) as session:
+        changed = refresh_models_capabilities_from_catalog(session)
+    logger.info("Model capabilities refreshed from catalogs changed=%s", changed)
+    return changed
 
 
 @celery_app.task(name="chatui.cleanup_retained_data")

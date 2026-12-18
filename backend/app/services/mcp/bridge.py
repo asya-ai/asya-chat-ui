@@ -18,6 +18,7 @@ from app.services.mcp.client import (
     call_mcp_tool,
     discover_server_capabilities,
     get_mcp_prompt,
+    lift_mcp_image_attachments,
     read_mcp_resource,
 )
 from app.services.mcp.registry import resolve_effective_mcp_servers
@@ -439,14 +440,23 @@ def _register_snapshots(
                             name=mcp_tool_name(_server.id, _remote),
                             output={**output, "error": str(error)},
                         )
+                    output, image_attachments = lift_mcp_image_attachments(output)
+                    spilled = maybe_spill_mcp_output(
+                        output,
+                        chat_id=_chat_id,
+                        server_id=_server.id,
+                        tool_name=_remote,
+                    )
+                    if (
+                        image_attachments
+                        and isinstance(spilled, dict)
+                        and not spilled.get("vision_attached")
+                    ):
+                        spilled = {**spilled, "vision_attached": True}
                     return ToolResult(
                         name=mcp_tool_name(_server.id, _remote),
-                        output=maybe_spill_mcp_output(
-                            output,
-                            chat_id=_chat_id,
-                            server_id=_server.id,
-                            tool_name=_remote,
-                        ),
+                        output=spilled,
+                        attachments=image_attachments,
                     )
                 except Exception as exc:
                     logger.warning(

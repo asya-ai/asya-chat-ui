@@ -321,6 +321,66 @@ def compact_mcp_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def lift_mcp_image_attachments(
+    output: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]] | None]:
+    """Move MCP image blocks onto tool attachments so the model can see them.
+
+    Base64 left inside the tool JSON is text, not an image. Vision input is a
+    separate image part built from attachments.
+    """
+    content = output.get("content")
+    if not isinstance(content, list):
+        return output, None
+    default_name = "image"
+    data = output.get("data")
+    if isinstance(data, dict):
+        file_obj = data.get("file")
+        if isinstance(file_obj, dict):
+            name = str(file_obj.get("name") or "").strip()
+            if name:
+                default_name = name
+    attachments: list[dict[str, Any]] = []
+    kept: list[Any] = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            kept.append(block)
+            continue
+        encoded = block.get("data")
+        if not isinstance(encoded, str) or not encoded:
+            kept.append(block)
+            continue
+        mime = str(block.get("mime_type") or block.get("mimeType") or "image/png")
+        mime = mime.split(";", 1)[0].strip() or "image/png"
+        if not mime.startswith("image/"):
+            kept.append(block)
+            continue
+        file_name = str(block.get("file_name") or "").strip() or default_name
+        if attachments and file_name == default_name:
+            file_name = f"{default_name}-{len(attachments) + 1}"
+        attachments.append(
+            {
+                "file_name": file_name,
+                "content_type": mime,
+                "data_base64": encoded,
+            }
+        )
+    if not attachments:
+        return output, None
+    lifted = dict(output)
+    if kept:
+        lifted["content"] = kept
+    else:
+        lifted.pop("content", None)
+    lifted["vision_attached"] = True
+    if isinstance(data, dict):
+        data_copy = dict(data)
+        data_copy["vision_attached"] = True
+        data_copy.setdefault("message", "Image attached for vision.")
+        lifted["data"] = data_copy
+    return lifted, attachments
+
+
 def truncate_json_text(value: Any, *, max_chars: int) -> Any:
     """Soft per-string cap only — does not drop structured fields."""
     if max_chars <= 0:

@@ -128,11 +128,11 @@ def test_mcp_tool_name_helpers() -> None:
 def test_mcp_action_summary_and_preview() -> None:
     assert (
         mcp_action_summary("data-lv__search_datasets", {"query": "buses"})
-        == "Querying data-lv: search_datasets"
+        == "search datasets: buses"
     )
     assert (
         tool_call_action_summary("stat-lv__query_table", {"path": "foo"})
-        == "Querying stat-lv: query_table"
+        == "query table"
     )
     assert (
         tool_call_action_summary("data-lv__list_resources", {})
@@ -183,6 +183,36 @@ def test_compact_mcp_tool_payload_keeps_non_text_blocks() -> None:
     )
     assert out["data"] == {"ok": True}
     assert out["content"] == [{"type": "image", "data": "abc"}]
+
+
+def test_lift_mcp_image_attachments_moves_bytes_out_of_json() -> None:
+    from app.services.mcp.client import lift_mcp_image_attachments
+
+    lifted, attachments = lift_mcp_image_attachments(
+        {
+            "is_error": False,
+            "data": {"file": {"name": "render.png"}, "size": 3},
+            "content": [
+                {
+                    "type": "image",
+                    "data": "abc",
+                    "mime_type": "image/png",
+                    "annotations": None,
+                    "meta": None,
+                }
+            ],
+        }
+    )
+    assert attachments == [
+        {
+            "file_name": "render.png",
+            "content_type": "image/png",
+            "data_base64": "abc",
+        }
+    ]
+    assert lifted["vision_attached"] is True
+    assert "content" not in lifted
+    assert "abc" not in json.dumps(lifted)
 
 
 @pytest.mark.asyncio

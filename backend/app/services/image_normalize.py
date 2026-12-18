@@ -157,3 +157,61 @@ def normalize_image_attachment(
         return file_name, content_type, data
 
     return _replace_extension(file_name, ".jpg"), "image/jpeg", jpeg
+
+
+# Vision providers reject oversized payloads. Shrink past this instead of
+# handing the model a truncated base64 string it cannot see.
+_VISION_MAX_BYTES = 4_000_000
+_VISION_MAX_EDGE = 2048
+
+
+def _jpeg_bytes(image: Image.Image, *, quality: int) -> bytes:
+    if image.mode in {"RGBA", "LA"} or (
+        image.mode == "P" and "transparency" in image.info
+    ):
+        rgba = image.convert("RGBA")
+        background = Image.new("RGB", rgba.size, (255, 255, 255))
+        background.paste(rgba, mask=rgba.getchannel("A"))
+        rgb = background
+    elif image.mode != "RGB":
+        rgb = image.convert("RGB")
+    else:
+        rgb = image
+    out = io.BytesIO()
+    rgb.save(out, format="JPEG", quality=quality, optimize=True)
+    return out.getvalue()
+
+
+def fit_image_for_vision(
+    file_name: str,
+    content_type: str,
+    data: bytes,
+) -> tuple[str, str, bytes, bool] | None:
+    """Return name, mime, bytes, and whether the image was resized.
+
+    None when the bytes are not a raster image a model can view.
+    """
+    if not data:
+        return None
+    name, mime, normalized = normalize_image_attachment(file_name, content_type, data)
+    if mime not in _PASSTHROUGH_MIME or not normalized:
+        return None
+    if len(normalized) <= _VISION_MAX_BYTES:
+        return name, mime, normalized, False
+    try:
+        _ensure_heif_support()
+        with Image.open(io.BytesIO(normalized)) as image:
+            image.load()
+            image.thumbnail((_VISION_MAX_EDGE, _VISION_MAX_EDGE))
+            frame = image.copy()
+        jpeg = _jpeg_bytes(frame, quality=85)
+        if len(jpeg) > _VISION_MAX_BYTES:
+            jpeg = _jpeg_bytes(frame, quality=60)
+        if len(jpeg) > _VISION_MAX_BYTES:
+            return None
+    except (UnidentifiedImageError, OSError, ValueError):
+        return None
+    except Exception:
+        logger.exception("Unexpected vision resize failure for %s", file_name)
+        return None
+    return _replace_extension(name, ".jpg"), "image/jpeg", jpeg, True

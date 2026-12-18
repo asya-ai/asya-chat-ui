@@ -57,6 +57,7 @@ class ModelRead(BaseModel):
     context_length: int | None = None
     supports_image_input: bool | None = None
     supports_image_output: bool | None = None
+    capabilities_overridden: bool = False
     uses_responses_api: bool | None = None
     reasoning_effort: str | None = None
     openrouter_endpoint: str | None = None
@@ -74,6 +75,8 @@ class ModelUpdateRequest(BaseModel):
     display_name: str | None = None
     reasoning_effort: str | None = None
     uses_responses_api: bool | None = None
+    supports_image_input: bool | None = None
+    supports_image_output: bool | None = None
     openrouter_endpoint: str | None = None
     # 1–4 to override; null (when field is set) clears back to auto.
     cost_tier: int | None = None
@@ -137,6 +140,7 @@ def _model_read(model: ChatModel, *, is_available: bool = True) -> ModelRead:
         context_length=model.context_length,
         supports_image_input=model.supports_image_input,
         supports_image_output=model.supports_image_output,
+        capabilities_overridden=bool(model.capabilities_overridden),
         uses_responses_api=model.uses_responses_api,
         reasoning_effort=model.reasoning_effort,
         openrouter_endpoint=model.openrouter_endpoint,
@@ -333,7 +337,7 @@ def create_model(
     if payload.provider == "vertex":
         _validate_vertex_model_invokable(session, org_uuid, normalized_model_name)
     resolved_input, resolved_output, resolved_context = resolve_capabilities_for_storage(
-        payload.provider, normalized_model_name
+        payload.provider, normalized_model_name, fetch_catalog=True
     )
     supports_image_input_value = (
         payload.supports_image_input
@@ -610,6 +614,12 @@ def update_model(
         model.reasoning_effort = _normalize_reasoning_effort(payload.reasoning_effort)
     if payload.uses_responses_api is not None:
         model.uses_responses_api = payload.uses_responses_api
+    if payload.supports_image_input is not None:
+        model.supports_image_input = payload.supports_image_input
+        model.capabilities_overridden = True
+    if payload.supports_image_output is not None:
+        model.supports_image_output = payload.supports_image_output
+        model.capabilities_overridden = True
     if payload.openrouter_endpoint is not None:
         if model.provider != "openrouter":
             raise HTTPException(
