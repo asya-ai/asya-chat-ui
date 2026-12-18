@@ -1,36 +1,37 @@
-from datetime import datetime, timedelta, timezone
 import base64
 import html
+import itertools
+import json
 import logging
 import re
 import secrets
-from io import BytesIO
 from collections.abc import AsyncIterator
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from typing import Any, Iterable, Literal
 from urllib.parse import quote, urlparse
 from uuid import UUID, uuid4
 
-import json
-import httpx
 import anyio
-from json_repair import loads as repair_json_loads
-from sqlalchemy import func, or_
+import httpx
+import jwt
 from fastapi import (
     APIRouter,
     Depends,
     File,
     HTTPException,
     UploadFile,
-    status,
     WebSocket,
     WebSocketDisconnect,
+    status,
 )
 from fastapi.responses import Response, StreamingResponse
-import jwt
+from json_repair import loads as repair_json_loads
 from jwt.exceptions import InvalidTokenError
-from pydantic import BaseModel, ValidationError, field_validator, model_validator
-from sqlmodel import Session, select
 from PIL import ExifTags, Image
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
+from sqlalchemy import func, or_
+from sqlmodel import Session, select
 
 from app.api.deps import _resolve_user_from_token_claims, get_current_user, get_db
 from app.core.config import settings
@@ -44,9 +45,9 @@ from app.models import (
     ChatGenerationTask,
     ChatMessage,
     ChatMessageAttachment,
-    ChatViewEvent,
-    ChatUpload,
     ChatModel,
+    ChatUpload,
+    ChatViewEvent,
     GenerationStatus,
     Org,
     UsageEvent,
@@ -61,13 +62,6 @@ from app.services.agent_access import (
     get_agent_role,
     user_display_label,
 )
-from app.services.org_service import require_org_member, require_provider_enabled
-from app.services.file_storage import (
-    attachment_bytes,
-    file_size,
-    store_chat_upload_bytes,
-)
-from app.services.image_normalize import normalize_image_attachment
 from app.services.chat_attachments import (
     ResolvedAttachmentPayload,
     copy_message_attachments,
@@ -75,7 +69,28 @@ from app.services.chat_attachments import (
     persist_resolved_attachments,
     persist_tool_attachment_dicts,
 )
-from app.services.team_service import allowed_model_ids
+from app.services.chat_filespace import (
+    family_chat_ids,
+    filespace_chat_id,
+    resolve_filespace_chat_id,
+)
+from app.services.feature_events import persist_feature_events
+from app.services.file_storage import (
+    attachment_bytes,
+    file_size,
+    store_chat_upload_bytes,
+)
+from app.services.generation_event_bus import (
+    SUBSCRIBE_TIMEOUT_SECONDS,
+    GenerationSubscription,
+)
+from app.services.image_normalize import normalize_image_attachment
+from app.services.instance_providers import get_provider_for_org
+from app.services.marp_export import (
+    export_presentation_via_scraper,
+    prepare_presentation_markdown,
+)
+from app.services.mcp import register_mcp_tools
 from app.services.model_capabilities import (
     ensure_model_capabilities,
     persist_responses_api_discovery,
@@ -83,66 +98,30 @@ from app.services.model_capabilities import (
     supports_image_input,
     supports_image_output,
 )
+from app.services.model_pricing import estimate_token_cost_usd
+from app.services.org_service import require_org_member, require_provider_enabled
 from app.services.providers.base import ChatResponse, ChatUsage
-from app.services.instance_providers import get_provider_for_org
 from app.services.system_prompts import (
     attach_user_context_stamps,
     build_system_prompt_messages,
     provider_chat_message,
 )
-from app.services.tools.image_tool import (
-    ImageToolContext,
-    build_chat_image_catalog,
-    edit_image,
-    format_chat_images_tool_hint,
-    generate_image,
-    get_image_model,
-    image_usage_token_fields,
-)
-from app.services.tools.code_execution import (
-    ALLOWED_IMPORTS_HINT,
-    CodeExecutionContext,
-    run_code_execution,
-)
-from app.services.tools.registry import ToolRegistry, ToolSpec, ToolResult
-from app.services.tools.pdf_tool import PdfToolContext, extract_pdf
-from app.services.tools.spreadsheet_tool import (
-    SpreadsheetToolContext,
-    chat_has_spreadsheet_attachments,
-    read_spreadsheet,
-    replace_spreadsheet_text,
-    search_spreadsheet,
-)
-from app.services.tools.memory_tools import (
-    MemoryToolContext,
-    search_past_chats,
-    store_memory,
-    remove_memory,
-)
-from app.services.tools.subagent_tools import (
-    SubagentToolContext,
-    await_subagents,
-    get_subagent_result,
-    spawn_subagent,
-)
-from app.services.chat_filespace import (
-    family_chat_ids,
-    filespace_chat_id,
-    resolve_filespace_chat_id,
-)
+from app.services.team_service import allowed_model_ids
+from app.services.tool_usage import persist_tool_model_usage_events
 from app.services.tools.agent_tools import (
     AgentToolContext,
     list_project_sources,
     propose_project_source,
     read_project_source,
     search_project_sources,
+)
+from app.services.tools.agent_tools import (
     _coerce_bool as _coerce_include_chats,
 )
-from app.services.tools.web_tools import (
-    WebToolContext,
-    download_attachments,
-    web_scrape,
-    web_search,
+from app.services.tools.code_execution import (
+    ALLOWED_IMPORTS_HINT,
+    CodeExecutionContext,
+    run_code_execution,
 )
 from app.services.tools.cowork_tools import (
     CoworkToolContext,
@@ -160,18 +139,42 @@ from app.services.tools.cowork_tools import (
     mime_for_document,
     start_coworking,
 )
-from app.services.marp_export import (
-    export_presentation_via_scraper,
-    prepare_presentation_markdown,
+from app.services.tools.image_tool import (
+    ImageToolContext,
+    build_chat_image_catalog,
+    edit_image,
+    format_chat_images_tool_hint,
+    generate_image,
+    get_image_model,
+    image_usage_token_fields,
 )
-from app.services.mcp import register_mcp_tools
-from app.services.generation_event_bus import (
-    SUBSCRIBE_TIMEOUT_SECONDS,
-    GenerationSubscription,
+from app.services.tools.memory_tools import (
+    MemoryToolContext,
+    remove_memory,
+    search_past_chats,
+    store_memory,
 )
-from app.services.model_pricing import estimate_token_cost_usd
-from app.services.feature_events import persist_feature_events
-from app.services.tool_usage import persist_tool_model_usage_events
+from app.services.tools.pdf_tool import PdfToolContext, extract_pdf
+from app.services.tools.registry import ToolRegistry, ToolResult, ToolSpec
+from app.services.tools.spreadsheet_tool import (
+    SpreadsheetToolContext,
+    chat_has_spreadsheet_attachments,
+    read_spreadsheet,
+    replace_spreadsheet_text,
+    search_spreadsheet,
+)
+from app.services.tools.subagent_tools import (
+    SubagentToolContext,
+    await_subagents,
+    get_subagent_result,
+    spawn_subagent,
+)
+from app.services.tools.web_tools import (
+    WebToolContext,
+    download_attachments,
+    web_scrape,
+    web_search,
+)
 from app.services.usage_limits import enforce_chat_usage_limits
 from app.workers.celery_app import celery_app
 
@@ -181,7 +184,8 @@ logger = logging.getLogger(__name__)
 MAX_CONTEXT_MESSAGES = 60
 HEAD_CONTEXT_MESSAGES = 4
 TAIL_CONTEXT_MESSAGES = 12
-MAX_TOOL_STEPS = 25
+# None = unlimited agentic tool steps.
+MAX_TOOL_STEPS: int | None = None
 MAX_WEB_SEARCH_CALLS = 3
 MAX_WEB_SCRAPE_CALLS = 10
 WEB_SCRAPE_ANSWER_MARKDOWN_LIMIT = 12000
@@ -1115,7 +1119,9 @@ def _build_tool_registry(
         )
 
         try:
-            from app.services.agents.chat_index import enqueue_missing_project_chat_indexes
+            from app.services.agents.chat_index import (
+                enqueue_missing_project_chat_indexes,
+            )
 
             if user_id:
                 enqueue_missing_project_chat_indexes(
@@ -2915,8 +2921,14 @@ async def _run_agentic_loop(
             return ["Executing code"]
         return [f"Running {name}"]
     consecutive_max_tokens = 0
-    for step_index in range(MAX_TOOL_STEPS):
-        step_label = f"Step {step_index + 1}/{MAX_TOOL_STEPS}"
+    for step_index in (
+        itertools.count() if MAX_TOOL_STEPS is None else range(MAX_TOOL_STEPS)
+    ):
+        step_label = (
+            f"Step {step_index + 1}"
+            if MAX_TOOL_STEPS is None
+            else f"Step {step_index + 1}/{MAX_TOOL_STEPS}"
+        )
         await _emit(step_label, "start")
         try:
             logger.info(

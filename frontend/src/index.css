@@ -405,3 +405,14 @@ body {
   /* ~4 digits + "." inside the padding gutter (avoids overflow-x clip). */
   padding-inline-start: 4.5ch;
 }
+
+@keyframes progress-indeterminate {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(250%); }
+}
+.progress-indeterminate {
+  animation: progress-indeterminate 1.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .progress-indeterminate { animation-duration: 3s; }
+}

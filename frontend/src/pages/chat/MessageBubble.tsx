@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react"
 import type { ComponentProps, CSSProperties, HTMLAttributes, ReactNode } from "react"
 import { useNavigate } from "@tanstack/react-router"
-import ReactMarkdown from "react-markdown"
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown"
 import remarkGfm from "remark-gfm"
 import remarkBreaks from "remark-breaks"
 import remarkMath from "remark-math"
@@ -483,6 +483,25 @@ const isFakeCoworkDocumentHref = (href: string | undefined | null): boolean => {
     return false
   } catch {
     return COWORK_FILE_EXT_RE.test(trimmed.split(/[\\/]/).pop() || "")
+  }
+}
+
+/** Schemes models use for files they produced (e.g. `sandbox:/mnt/data/deck.pptx`). */
+const FILE_REFERENCE_SCHEME_RE = /^(sandbox|attachment|file):/i
+
+/** Keep file-reference hrefs intact so the link renderer can map them to real downloads. */
+const markdownUrlTransform = (url: string) =>
+  FILE_REFERENCE_SCHEME_RE.test(url.trim()) ? url : defaultUrlTransform(url)
+
+/** Last path segment of an href, decoded and lowercased ("sandbox:/mnt/data/A.pptx" → "a.pptx"). */
+const hrefFileName = (href: string | undefined | null): string => {
+  if (!href) return ""
+  const path = href.trim().replace(FILE_REFERENCE_SCHEME_RE, "").split(/[?#]/)[0]
+  const segment = path.split(/[\\/]/).filter(Boolean).pop() || ""
+  try {
+    return decodeURIComponent(segment).toLowerCase()
+  } catch {
+    return segment.toLowerCase()
   }
 }
 
@@ -1314,6 +1333,7 @@ const MarkdownBlock = memo(function MarkdownBlock({
       remarkPlugins={MARKDOWN_REMARK_PLUGINS}
       rehypePlugins={MARKDOWN_REHYPE_PLUGINS}
       components={components}
+      urlTransform={markdownUrlTransform}
     >
       {markdown}
     </ReactMarkdown>
@@ -1682,6 +1702,7 @@ const MessageBubbleComponent = ({
   // stable stops react-markdown from remounting the whole tree on every streamed token
   // (which caused jitter and lost text selection).
   const markdownCtx = useRef({
+    generatedFiles: [] as DownloadableAttachment[],
     chatImageUrlMap,
     latestInlineImageUrl,
     sourceCitationMaps,
@@ -1690,6 +1711,7 @@ const MessageBubbleComponent = ({
   })
   // eslint-disable-next-line react-hooks/refs -- intentional: read by renderers at render time
   markdownCtx.current = {
+    generatedFiles,
     chatImageUrlMap,
     latestInlineImageUrl,
     sourceCitationMaps,
@@ -1772,7 +1794,29 @@ const MessageBubbleComponent = ({
       },
       a({ children, node, href, ...rest }: any) {
         void node
-        if (isFakeCoworkDocumentHref(href)) {
+        const files = markdownCtx.current.generatedFiles
+        const trimmedHref = typeof href === "string" ? href.trim() : ""
+        const isFileReference = !trimmedHref || FILE_REFERENCE_SCHEME_RE.test(trimmedHref)
+        const linkedName = hrefFileName(trimmedHref)
+        // Map links to files this answer produced onto the real download, so clicking
+        // the link downloads instead of opening an empty href (= reloading the page).
+        const file =
+          (linkedName &&
+            files.find((candidate) => candidate.file_name?.trim().toLowerCase() === linkedName)) ||
+          (isFileReference && files.length === 1 ? files[0] : undefined)
+        if (file) {
+          return (
+            <a
+              {...rest}
+              href={attachmentDownloadSrc(file)}
+              download={file.file_name ?? undefined}
+              className="underline underline-offset-2 break-all"
+            >
+              {children}
+            </a>
+          )
+        }
+        if (isFileReference || isFakeCoworkDocumentHref(href)) {
           return <span className="font-medium">{children}</span>
         }
         return (
@@ -1975,7 +2019,7 @@ const MessageBubbleComponent = ({
         markdown={resolved}
         urgent={isLiveGeneration}
         components={markdownComponents}
-        renderVersion={`${uniqueSources.length}`}
+        renderVersion={`${uniqueSources.length}:${generatedFiles.length}`}
       />
     )
   }

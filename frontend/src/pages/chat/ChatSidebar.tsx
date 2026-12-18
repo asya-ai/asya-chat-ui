@@ -319,6 +319,35 @@ const FigmaIcon = ({ src, className }: { src: string; className?: string }) => (
   />
 )
 
+/** Splits "Report.final.docx" → ["Report.final", ".docx"]; no extension → [name, ""]. */
+const splitExtension = (name: string): [string, string] => {
+  const match = /^(.+?)(\.(?:tar\.gz|[a-z0-9]{1,8}))$/i.exec(name.trim())
+  return match ? [match[1], match[2]] : [name.trim(), ""]
+}
+
+/** Display name for a source: title, with the file's extension kept visible. */
+const sourceDisplayName = (source: AgentSource): string => {
+  const base = (source.title || source.file_name || source.url || "—").trim()
+  const [, ext] = splitExtension(source.file_name || "")
+  if (ext && !base.toLowerCase().endsWith(ext.toLowerCase())) return `${base}${ext}`
+  return base
+}
+
+const errorText = (error: unknown) =>
+  error instanceof Error ? error.message : String(error)
+
+function IndeterminateBar() {
+  return (
+    <div
+      role="progressbar"
+      aria-busy="true"
+      className="relative bg-secondary rounded-full w-full h-1 overflow-hidden"
+    >
+      <div className="absolute inset-y-0 bg-primary rounded-full w-2/5 progress-indeterminate" />
+    </div>
+  )
+}
+
 const sourceStatusLabel = (
   status: AgentSource["status"],
   t: (key: "project_status_queued" | "project_status_indexing" | "project_status_ready" | "project_status_failed") => string
@@ -389,6 +418,16 @@ export const ChatSidebar = ({
   const [sourceUrl, setSourceUrl] = useState("")
   const [sourceUrlTitle, setSourceUrlTitle] = useState("")
   const [sourceBusy, setSourceBusy] = useState(false)
+  const [pendingUploads, setPendingUploads] = useState<
+    { id: string; name: string; error?: string }[]
+  >([])
+  const [busySourceIds, setBusySourceIds] = useState<Set<string>>(new Set())
+  const renameDoneRef = useRef(false)
+  const [renamingSource, setRenamingSource] = useState<{
+    id: string
+    stem: string
+    ext: string
+  } | null>(null)
   const [projectFilesDragActive, setProjectFilesDragActive] = useState(false)
   const [deletingSourceId, setDeletingSourceId] = useState<string | null>(null)
   const [collapsedSourceIds, setCollapsedSourceIds] = useState<Set<string>>(() => new Set())
@@ -458,12 +497,13 @@ export const ChatSidebar = ({
     if (options?.initial) setSourcesLoading(true)
     try {
       setSources(await agentApi.listSources(agentId))
-    } catch {
+    } catch (error) {
       if (options?.initial) setSources([])
+      toast.error(t("project_action_failed"), { description: errorText(error) })
     } finally {
       if (options?.initial) setSourcesLoading(false)
     }
-  }, [])
+  }, [t])
 
   useEffect(() => {
     setSources([])
@@ -726,25 +766,90 @@ export const ChatSidebar = ({
 
   const uploadProjectSourceFiles = async (files: File[]) => {
     if (!focusedAgentId || files.length === 0 || sourceBusy) return
+    const agentId = focusedAgentId
+    const batch = files.map((file, index) => ({
+      id: `${Date.now()}-${index}-${file.name}`,
+      name: file.name,
+    }))
+    setPendingUploads((prev) => [...prev.filter((item) => !item.error), ...batch])
+    const markFailed = (id: string, name: string, error: unknown) => {
+      const message = errorText(error)
+      setPendingUploads((prev) =>
+        prev.map((item) => (item.id === id ? { ...item, error: message } : item))
+      )
+      toast.error(`${t("project_upload_failed")}: ${name}`, { description: message })
+    }
     try {
       setSourceBusy(true)
-      const attachments = await readFilesAsAttachments(files)
       await Promise.all(
-        attachments.map((attachment, index) =>
-          agentApi.createSource(focusedAgentId, {
-            kind: "file",
-            title: files[index]?.name || attachment.file_name,
-            file_name: attachment.file_name,
-            content_type: attachment.content_type,
-            data_base64: attachment.data_base64,
-          })
-        )
+        files.map(async (file, index) => {
+          const { id, name } = batch[index]
+          try {
+            const [attachment] = await readFilesAsAttachments([file])
+            await agentApi.createSource(agentId, {
+              kind: "file",
+              title: name || attachment.file_name,
+              file_name: attachment.file_name,
+              content_type: attachment.content_type,
+              data_base64: attachment.data_base64,
+            })
+            setPendingUploads((prev) => prev.filter((item) => item.id !== id))
+          } catch (error) {
+            markFailed(id, name, error)
+          }
+        })
       )
-      await loadSources(focusedAgentId)
+      await loadSources(agentId)
     } finally {
       setSourceBusy(false)
       if (fileInputRef.current) fileInputRef.current.value = ""
     }
+  }
+
+  const runSourceAction = async (sourceId: string, action: () => Promise<unknown>) => {
+    if (!focusedAgentId) return
+    const agentId = focusedAgentId
+    setBusySourceIds((prev) => new Set(prev).add(sourceId))
+    try {
+      await action()
+      await loadSources(agentId)
+    } catch (error) {
+      toast.error(t("project_action_failed"), { description: errorText(error) })
+      void loadSources(agentId)
+    } finally {
+      setBusySourceIds((prev) => {
+        const next = new Set(prev)
+        next.delete(sourceId)
+        return next
+      })
+    }
+  }
+
+  const startRenameSource = (source: AgentSource) => {
+    const [stem, ext] = splitExtension(sourceDisplayName(source))
+    renameDoneRef.current = false
+    setRenamingSource({ id: source.id, stem, ext })
+  }
+
+  const cancelRenameSource = () => {
+    renameDoneRef.current = true
+    setRenamingSource(null)
+  }
+
+  const commitRenameSource = async (source: AgentSource) => {
+    const pending = renamingSource
+    // Enter + the blur that follows, or Escape + blur, must not save twice / at all.
+    if (renameDoneRef.current || !pending || pending.id !== source.id) return
+    renameDoneRef.current = true
+    setRenamingSource(null)
+    const stem = pending.stem.trim()
+    const title = `${stem}${pending.ext}`
+    if (!stem || title === sourceDisplayName(source)) return
+    // Optimistic: show the new name immediately, roll back on failure.
+    setSources((prev) => prev.map((item) => (item.id === source.id ? { ...item, title } : item)))
+    await runSourceAction(source.id, () =>
+      agentApi.updateSource(focusedAgentId!, source.id, { title })
+    )
   }
 
   const handleUploadFiles = async (files: FileList | null) => {
@@ -795,6 +900,8 @@ export const ChatSidebar = ({
       setSourceUrlTitle("")
       setUrlOpen(false)
       await loadSources(focusedAgentId)
+    } catch (error) {
+      toast.error(t("project_action_failed"), { description: errorText(error) })
     } finally {
       setSourceBusy(false)
     }
@@ -1584,7 +1691,11 @@ export const ChatSidebar = ({
                             disabled={sourceBusy}
                             onClick={() => fileInputRef.current?.click()}
                           >
-                            <Upload aria-hidden="true" />
+                            {sourceBusy ? (
+                              <Loader2 aria-hidden="true" className="animate-spin" />
+                            ) : (
+                              <Upload aria-hidden="true" />
+                            )}
                             {t("project_upload_files")}
                           </Button>
                           <Button
@@ -1600,7 +1711,7 @@ export const ChatSidebar = ({
                             ref={fileInputRef}
                             type="file"
                             multiple
-                            accept=".doc,.docx,.xls,.xlsx,.md,.txt,.pdf,.ppt,.pptx,.csv,.json,.xml,.html,.htm,.yaml,.yml,.odt,.ods,.odp,.odg,.odf,.zip,.tar,.tgz,.tar.gz,.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff,image/*"
+                            accept=".doc,.dot,.docx,.rtf,.pps,.pot,.xls,.xlsx,.md,.txt,.pdf,.ppt,.pptx,.csv,.json,.xml,.html,.htm,.yaml,.yml,.odt,.ods,.odp,.odg,.odf,.zip,.tar,.tgz,.tar.gz,.png,.jpg,.jpeg,.gif,.webp,.bmp,.tif,.tiff,image/*"
                             className="hidden"
                             onChange={(event) => void handleUploadFiles(event.target.files)}
                           />
@@ -1630,14 +1741,61 @@ export const ChatSidebar = ({
                               disabled={sourceBusy || !sourceUrl.trim()}
                               onClick={() => void handleAddUrl()}
                             >
+                              {sourceBusy ? (
+                                <Loader2 aria-hidden="true" className="animate-spin" />
+                              ) : null}
                               {t("project_add_url_action")}
                             </Button>
                           </div>
                         ) : null}
 
+                        {pendingUploads.length > 0 ? (
+                          <div className="flex flex-col gap-2" aria-live="polite">
+                            {pendingUploads.map((item) => (
+                              <div
+                                key={item.id}
+                                className={cn(
+                                  "flex flex-col gap-1 px-2 py-1.5 border rounded-lg",
+                                  item.error ? "border-destructive/50 bg-destructive/5" : "border-border"
+                                )}
+                              >
+                                <div className="flex justify-between items-center gap-2">
+                                  <p className="min-w-0 font-medium text-sm truncate">{item.name}</p>
+                                  {item.error ? (
+                                    <Button
+                                      type="button"
+                                      variant="ghost"
+                                      size="icon-sm"
+                                      className="size-7 shrink-0"
+                                      aria-label={t("project_dismiss")}
+                                      onClick={() =>
+                                        setPendingUploads((prev) => prev.filter((p) => p.id !== item.id))
+                                      }
+                                    >
+                                      <X aria-hidden="true" className="size-4" />
+                                    </Button>
+                                  ) : (
+                                    <span className="text-muted-foreground text-xs shrink-0">
+                                      {t("project_uploading_file")}
+                                    </span>
+                                  )}
+                                </div>
+                                {item.error ? (
+                                  <p className="text-destructive text-xs">{item.error}</p>
+                                ) : (
+                                  <IndeterminateBar />
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
                         {sourcesLoading ? (
-                          <p className="text-muted-foreground text-sm">{t("project_loading_one")}</p>
-                        ) : sources.length === 0 ? (
+                          <div className="flex items-center gap-2 text-muted-foreground text-sm">
+                            <Loader2 aria-hidden="true" className="size-4 animate-spin" />
+                            {t("project_loading_one")}
+                          </div>
+                        ) : sources.length === 0 && pendingUploads.length === 0 ? (
                           <p className="py-4 text-muted-foreground text-sm text-center">
                             {t("project_no_files")}
                           </p>
@@ -1670,8 +1828,18 @@ export const ChatSidebar = ({
                                     return next
                                   })
                                 const isCloud = source.kind === "cloud"
-                                const providerLabel =
-                                  source.cloud_provider === "google_drive"
+                                const isProcessing =
+                                  source.status === "queued" || source.status === "indexing"
+                                const isFailed = source.status === "failed"
+                                const isBusy = busySourceIds.has(source.id)
+                                const canRename = !isCloud
+                                const isRenaming = renamingSource?.id === source.id
+                                const displayName = sourceDisplayName(source)
+                                const [displayStem, displayExt] = splitExtension(displayName)
+                                // Nested items inherit the provider from their folder — don't repeat the badge.
+                                const providerLabel = nested
+                                  ? null
+                                  : source.cloud_provider === "google_drive"
                                     ? t("project_cloud_drive")
                                     : source.cloud_provider === "onedrive"
                                       ? t("project_cloud_onedrive")
@@ -1682,43 +1850,95 @@ export const ChatSidebar = ({
                                     className={nested ? "ml-3 flex flex-col gap-2" : "flex flex-col gap-2"}
                                   >
                                     <div
-                                      className="sidebar-stagger-item flex flex-col gap-1 px-2 py-1 border border-border rounded-lg"
+                                      className={cn(
+                                        "sidebar-stagger-item flex flex-col gap-1 px-2 py-1 border rounded-lg",
+                                        isFailed ? "border-destructive/50 bg-destructive/5" : "border-border"
+                                      )}
                                       style={staggerStyle(index)}
                                     >
-                                      <div className="flex justify-between items-center gap-2">
-                                        {collapsible ? (
+                                      <div className="flex justify-between items-start gap-1">
+                                        {isRenaming && renamingSource ? (
+                                          <form
+                                            className="flex flex-1 items-center gap-1 min-w-0 py-0.5"
+                                            onSubmit={(event) => {
+                                              event.preventDefault()
+                                              void commitRenameSource(source)
+                                            }}
+                                          >
+                                            <Input
+                                              autoFocus
+                                              value={renamingSource.stem}
+                                              aria-label={t("project_rename_file")}
+                                              className="flex-1 h-7 text-sm"
+                                              onFocus={(event) => event.currentTarget.select()}
+                                              onChange={(event) =>
+                                                setRenamingSource((prev) =>
+                                                  prev ? { ...prev, stem: event.target.value } : prev
+                                                )
+                                              }
+                                              onKeyDown={(event) => {
+                                                if (event.key === "Escape") {
+                                                  event.preventDefault()
+                                                  cancelRenameSource()
+                                                }
+                                              }}
+                                              onBlur={() => void commitRenameSource(source)}
+                                            />
+                                            {renamingSource.ext ? (
+                                              <span className="text-muted-foreground text-sm shrink-0">
+                                                {renamingSource.ext}
+                                              </span>
+                                            ) : null}
+                                          </form>
+                                        ) : collapsible ? (
                                           <button
                                             type="button"
-                                            className="flex items-center gap-1 min-w-0 text-left"
+                                            className="flex flex-1 items-start gap-1 min-w-0 py-1 text-left"
                                             aria-expanded={!collapsed}
+                                            title={displayName}
                                             onClick={toggleCollapsed}
                                           >
                                             {collapsed ? (
-                                              <ChevronRight aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                                              <ChevronRight aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                                             ) : (
-                                              <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
+                                              <ChevronDown aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
                                             )}
-                                            <span className="min-w-0 font-medium text-sm truncate">
-                                              {source.title || source.file_name || source.url || "—"}
-                                            </span>
-                                            <span className="text-muted-foreground text-xs shrink-0">
-                                              ({children.length})
+                                            <span className="min-w-0 font-medium text-sm wrap-anywhere line-clamp-2">
+                                              {displayName}{" "}
+                                              <span className="font-normal text-muted-foreground text-xs">
+                                                ({children.length})
+                                              </span>
                                             </span>
                                           </button>
                                         ) : (
-                                          <p className="min-w-0 font-medium text-sm truncate">
-                                            {source.title || source.file_name || source.url || "—"}
+                                          <p
+                                            className={cn(
+                                              "flex-1 min-w-0 py-1 font-medium text-sm wrap-anywhere line-clamp-2",
+                                              canRename && "cursor-text"
+                                            )}
+                                            title={displayName}
+                                            onDoubleClick={canRename ? () => startRenameSource(source) : undefined}
+                                          >
+                                            {displayStem}
+                                            {displayExt ? (
+                                              <span className="text-muted-foreground">{displayExt}</span>
+                                            ) : null}
                                           </p>
                                         )}
-                                        <div className="flex items-center gap-1 shrink-0">
-                                          {providerLabel ? (
-                                            <span className="bg-secondary px-1.5 py-0.5 rounded-full font-medium text-xs">
-                                              {providerLabel}
-                                            </span>
+                                        <div className="flex items-center shrink-0">
+                                          {canRename && !isRenaming ? (
+                                            <Button
+                                              type="button"
+                                              variant="ghost"
+                                              size="icon-sm"
+                                              className="size-7"
+                                              aria-label={t("project_rename_file")}
+                                              disabled={isBusy}
+                                              onClick={() => startRenameSource(source)}
+                                            >
+                                              <Pencil aria-hidden="true" className="size-4" />
+                                            </Button>
                                           ) : null}
-                                          <span className="bg-secondary px-1.5 py-0.5 rounded-full font-medium text-xs">
-                                            {sourceStatusLabel(source.status, t)}
-                                          </span>
                                           <Button
                                             type="button"
                                             variant="ghost"
@@ -1729,21 +1949,19 @@ export const ChatSidebar = ({
                                                 ? t("project_sync_cloud_aria")
                                                 : t("project_reindex_aria")
                                             }
+                                            disabled={isBusy}
                                             onClick={() => {
-                                              void (
+                                              void runSourceAction(source.id, () =>
                                                 isCloud
-                                                  ? agentApi.syncCloudSource(
-                                                      focusedAgent.id,
-                                                      source.id
-                                                    )
-                                                  : agentApi.reindexSource(
-                                                      focusedAgent.id,
-                                                      source.id
-                                                    )
-                                              ).then(() => loadSources(focusedAgent.id))
+                                                  ? agentApi.syncCloudSource(focusedAgent.id, source.id)
+                                                  : agentApi.reindexSource(focusedAgent.id, source.id)
+                                              )
                                             }}
                                           >
-                                            <RefreshCw aria-hidden="true" className="size-4" />
+                                            <RefreshCw
+                                              aria-hidden="true"
+                                              className={cn("size-4", isBusy && "animate-spin")}
+                                            />
                                           </Button>
                                           <Button
                                             type="button"
@@ -1761,19 +1979,54 @@ export const ChatSidebar = ({
                                                     source.id
                                                   )
                                                   await loadSources(focusedAgent.id)
+                                                } catch (error) {
+                                                  toast.error(t("project_action_failed"), {
+                                                    description: errorText(error),
+                                                  })
                                                 } finally {
                                                   setDeletingSourceId(null)
                                                 }
                                               })()
                                             }}
                                           >
-                                            <Trash2 aria-hidden="true" className="size-4" />
+                                            {deletingSourceId === source.id ? (
+                                              <Loader2 aria-hidden="true" className="size-4 animate-spin" />
+                                            ) : (
+                                              <Trash2 aria-hidden="true" className="size-4" />
+                                            )}
                                           </Button>
                                         </div>
                                       </div>
-                                      <p className="text-muted-foreground text-xs line-clamp-2">
-                                        {source.summary || source.url || source.error_message || ""}
-                                      </p>
+                                      <div className="flex flex-wrap items-center gap-1">
+                                        {providerLabel ? (
+                                          <span className="bg-secondary px-1.5 py-0.5 rounded-full font-medium text-[11px]">
+                                            {providerLabel}
+                                          </span>
+                                        ) : null}
+                                        <span
+                                          className={cn(
+                                            "flex items-center gap-1 px-1.5 py-0.5 rounded-full font-medium text-[11px]",
+                                            isFailed
+                                              ? "bg-destructive/10 text-destructive"
+                                              : "bg-secondary"
+                                          )}
+                                        >
+                                          {isProcessing ? (
+                                            <Loader2 aria-hidden="true" className="size-3 animate-spin" />
+                                          ) : null}
+                                          {sourceStatusLabel(source.status, t)}
+                                        </span>
+                                      </div>
+                                      {isProcessing ? <IndeterminateBar /> : null}
+                                      {isFailed && source.error_message ? (
+                                        <p className="text-destructive text-xs line-clamp-3">
+                                          {source.error_message}
+                                        </p>
+                                      ) : (
+                                        <p className="text-muted-foreground text-xs line-clamp-2">
+                                          {source.summary || source.url || source.error_message || ""}
+                                        </p>
+                                      )}
                                     </div>
                                     {collapsed ? null : children.map((child) => renderSource(child, true))}
                                   </div>

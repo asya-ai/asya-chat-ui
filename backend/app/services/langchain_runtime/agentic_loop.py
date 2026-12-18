@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
+import re
 import time
 from contextvars import ContextVar
 from typing import Any, Awaitable, Callable
@@ -10,6 +12,8 @@ from typing import Any, Awaitable, Callable
 import anyio
 from json_repair import loads as repair_json_loads
 
+from app.services.langchain_runtime.tool_adapters import LangChainToolExecutor
+from app.services.mcp import mcp_source_items_from_tool_result
 from app.services.providers.base import ChatUsage
 from app.services.tools.image_tool import image_usage_token_fields
 from app.services.tools.previews import (
@@ -17,13 +21,43 @@ from app.services.tools.previews import (
     tool_call_input_preview,
     tool_call_output_preview,
 )
-from app.services.tools.registry import ToolResult, ToolRegistry
-from app.services.langchain_runtime.tool_adapters import LangChainToolExecutor
-from app.services.mcp import mcp_source_items_from_tool_result
+from app.services.tools.registry import ToolRegistry, ToolResult
 
 logger = logging.getLogger(__name__)
 
 WEB_SCRAPE_ANSWER_MARKDOWN_LIMIT = 12000
+
+
+# Phrases that announce work the model has not done yet ("Let me check…", "Apskatīšu…").
+_INTENT_PATTERNS = re.compile(
+    r"(\b(let me|let's|i'll|i will|i am going to|i'm going to|i need to|next,? i|now i|"
+    r"first,? i|i'll now|i will now|going to (check|look|search|read|open|review|analy[sz]e))\b"
+    r"|\b(es )?(tagad |vispirms |vēl )?(apskatīšu|pārbaudīšu|izpētīšu|meklēšu|atvēršu|"
+    r"izlasīšu|paskatīšos|noskaidrošu|sagatavošu|izveidošu|apskatīsim|pārbaudīsim|"
+    r"paskatīsimies|izpētīsim|meklēsim)\b"
+    r"|(確認します|調べます|見てみます|検索します|確認してみます|読みます|作成します))",
+    re.IGNORECASE,
+)
+_MAX_INTENT_NUDGES = 2
+
+
+def _announces_unfinished_work(text: str) -> bool:
+    """True when a tool-less reply only announces next steps instead of answering."""
+    stripped = text.strip()
+    if not stripped or len(stripped) > 1200:
+        return False
+    # Long, structured answers that merely mention a next step are real answers.
+    if stripped.count("\n\n") >= 4 or "```" in stripped:
+        return False
+    tail = stripped[-300:]
+    last_paragraph = tail.split("\n\n")[-1]
+    # A question to the user is a legitimate stopping point.
+    if "?" in last_paragraph or "？" in last_paragraph:
+        return False
+    if stripped.endswith((":", "…", "...", "：")):
+        return True
+    last_paragraph = re.sub(r"let me know", "", last_paragraph, flags=re.IGNORECASE)
+    return bool(_INTENT_PATTERNS.search(last_paragraph))
 
 
 def _tool_names_in_history(messages: list[dict]) -> list[str]:
@@ -332,7 +366,7 @@ async def run_agentic_loop_langchain(
     model_name: str,
     messages: list[dict],
     tool_registry: ToolRegistry,
-    max_steps: int,
+    max_steps: int | None,
     pending_attachments: list[dict] | None = None,
     activity_sender: anyio.abc.ObjectSendStream | None = None,
     tool_event_sender: anyio.abc.ObjectSendStream | None = None,
@@ -535,6 +569,7 @@ async def run_agentic_loop_langchain(
 
     consecutive_empty = 0
     consecutive_length = 0
+    intent_nudges = 0
     resume_from_step = 0
     if resume_state:
         attachments = list(resume_state.get("attachments") or attachments)
@@ -615,10 +650,17 @@ async def run_agentic_loop_langchain(
             row,
         )
 
-    for step in range(resume_from_step, max_steps):
+    for step in (
+        itertools.count(resume_from_step)
+        if max_steps is None
+        else range(resume_from_step, max_steps)
+    ):
         # tool_search may have activated deferred tools during the previous step.
         tool_specs = executor.list_specs()
-        await _emit_activity(f"Step {step + 1}/{max_steps}", "start")
+        await _emit_activity(
+            f"Step {step + 1}" if max_steps is None else f"Step {step + 1}/{max_steps}",
+            "start",
+        )
         thinking_label = "Thinking"
         await _emit_activity(thinking_label, "start")
         model_t0 = time.perf_counter()
@@ -770,6 +812,46 @@ async def run_agentic_loop_langchain(
                         "content": "Please provide the final answer now.",
                     }
                 )
+                await _emit_activity(thinking_label, "end")
+                await _publish_step_timing(
+                    step,
+                    model_ms=model_ms,
+                    tools_ms=0,
+                    tool_names=[],
+                    usage_snapshot=step_usage,
+                    finish=finish_reason,
+                    exec_runs=[],
+                )
+                await _save_step_checkpoint(step + 1)
+                continue
+
+            # Model announced work ("Let me check X…") but stopped without calling a tool.
+            if (
+                tool_specs
+                and intent_nudges < _MAX_INTENT_NUDGES
+                and (max_steps is None or step + 1 < max_steps)
+                and _announces_unfinished_work(step_text)
+            ):
+                intent_nudges += 1
+                logger.info(
+                    "Agentic step %s/%s announced work without tool calls; nudging (%s/%s)",
+                    step + 1,
+                    max_steps,
+                    intent_nudges,
+                    _MAX_INTENT_NUDGES,
+                )
+                messages.append({"role": "assistant", "content": content})
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "You described what you are going to do but did not do it. "
+                            "Do it now: call the needed tools, then give the complete answer. "
+                            "Do not announce steps without performing them."
+                        ),
+                    }
+                )
+                await _emit_delta("\n\n")
                 await _emit_activity(thinking_label, "end")
                 await _publish_step_timing(
                     step,
@@ -1195,7 +1277,9 @@ async def run_agentic_loop_langchain(
             wait_for_write_decision,
         )
         from app.services.integrations.write_safety import classify_external_write
-        from app.services.tools.previews import tool_call_action_summary as _summary_for_write
+        from app.services.tools.previews import (
+            tool_call_action_summary as _summary_for_write,
+        )
 
         read_indices: list[int] = []
         write_indices: list[int] = []

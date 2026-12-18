@@ -87,7 +87,7 @@
     "typescript-eslint": "^8.72.0",
     "vite": "^8.3.4",
     "vite-plugin-pwa": "^2.0.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   },
   "pnpm": {
     "overrides": {
@@ -97,7 +97,19 @@
       "chevrotain": "^13.2.0",
       "@xmldom/xmldom": ">=0.9.12",
       "image-size": ">=2.0.3",
-      "katex": ">=0.18.2"
+      "katex": ">=0.18.2",
+      "@hono/node-server": "^2.1.6",
+      "@vitest/mocker": "^4.1.12",
+      "cross-spawn": "^7.1.1",
+      "dompurify": "^3.5.0",
+      "hono": "^4.13.16",
+      "markdown-it": "^14.3.3",
+      "minimatch@>=7 <11.0.8": "^11.0.8",
+      "qs": "^6.16.1",
+      "serialize-javascript": "^7.1.3",
+      "seroval": "^1.6.11",
+      "systeminformation": "^5.33.16",
+      "terser": "^5.51.3"
     }
   }
 }

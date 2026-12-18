@@ -767,6 +767,7 @@ export const lv = {
   project_upload_failed: "Augšupielāde neizdevās",
   project_action_failed: "Darbība neizdevās",
   project_dismiss: "Aizvērt",
+  project_rename_file: "Pārdēvēt failu",
   project_status_failed: "Neizdevās",
   project_instructions_saved: "Projekta instrukcijas saglabātas.",
   project_files_read_failed: "Neizdevās nolasīt atlasītos failus",

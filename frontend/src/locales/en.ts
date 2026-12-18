@@ -765,6 +765,7 @@ export const en = {
   project_upload_failed: "Upload failed",
   project_action_failed: "Action failed",
   project_dismiss: "Dismiss",
+  project_rename_file: "Rename file",
   project_status_failed: "Failed",
   project_instructions_saved: "Project instructions saved.",
   project_files_read_failed: "Failed to read selected files",

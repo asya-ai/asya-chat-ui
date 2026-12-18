@@ -766,6 +766,7 @@ export const ja = {
   project_upload_failed: "アップロードに失敗しました",
   project_action_failed: "操作に失敗しました",
   project_dismiss: "閉じる",
+  project_rename_file: "ファイル名を変更",
   project_status_failed: "失敗",
   project_instructions_saved: "プロジェクトの指示を保存しました。",
   project_files_read_failed: "選択したファイルの読み取りに失敗しました",

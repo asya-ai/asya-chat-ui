@@ -87,6 +87,200 @@ def _extract_docx(raw: bytes) -> str:
     return "\n".join(part for part in texts if part.strip())
 
 
+def _extract_doc(raw: bytes) -> str:
+    """Extract text from a legacy Word 97-2003 (.doc) file via its piece table."""
+    import struct
+
+    import olefile
+
+    if not olefile.isOleFile(io.BytesIO(raw)):
+        # Some ".doc" files are actually RTF, HTML or docx renamed.
+        if raw[:4] == b"PK\x03\x04":
+            return _extract_docx(raw)
+        if raw[:5] == b"{\\rtf":
+            return _extract_rtf(raw)
+        return _decode_text_bytes(raw)
+
+    with olefile.OleFileIO(io.BytesIO(raw)) as ole:
+        if not ole.exists("WordDocument"):
+            raise ValueError("File is not a Word document.")
+        word = ole.openstream("WordDocument").read()
+        flags = struct.unpack_from("<H", word, 0x0A)[0]
+        if flags & 0x0100:
+            raise ValueError("Encrypted .doc files are not supported.")
+        table_name = "1Table" if flags & 0x0200 else "0Table"
+        if not ole.exists(table_name):
+            raise ValueError("Corrupt .doc file: table stream missing.")
+        table = ole.openstream(table_name).read()
+
+    # FibRgFcLcb97: fcClx at index 33 (8 bytes per pair) after the FibRgLw block.
+    csw = struct.unpack_from("<H", word, 32)[0]
+    pos = 34 + csw * 2
+    cslw = struct.unpack_from("<H", word, pos)[0]
+    pos += 2 + cslw * 4 + 2  # skip FibRgLw and cbRgFcLcb
+    fc_clx, lcb_clx = struct.unpack_from("<II", word, pos + 33 * 8)
+    clx = table[fc_clx : fc_clx + lcb_clx]
+
+    i = 0
+    while i < len(clx) and clx[i] == 0x01:  # skip Prc entries
+        i += 3 + struct.unpack_from("<H", clx, i + 1)[0]
+    if i >= len(clx) or clx[i] != 0x02:
+        raise ValueError("Corrupt .doc file: piece table missing.")
+    lcb = struct.unpack_from("<I", clx, i + 1)[0]
+    plc = clx[i + 5 : i + 5 + lcb]
+    n = (lcb - 4) // 12
+    cps = struct.unpack_from(f"<{n + 1}I", plc, 0)
+    parts: list[str] = []
+    for k in range(n):
+        fc = struct.unpack_from("<I", plc, (n + 1) * 4 + k * 8 + 2)[0]
+        count = cps[k + 1] - cps[k]
+        if fc & 0x40000000:
+            start = (fc & 0x3FFFFFFF) // 2
+            parts.append(word[start : start + count].decode("cp1252", errors="replace"))
+        else:
+            parts.append(word[fc : fc + count * 2].decode("utf-16-le", errors="replace"))
+    text = "".join(parts)
+    # Drop field codes (\x13 code \x14 result \x15 -> result) and normalise control chars.
+    text = re.sub(r"\x13[^\x13\x14\x15]*\x14", "", text)
+    text = re.sub(r"\x13[^\x13\x15]*\x15", "", text)
+    text = text.translate({0x0D: "\n", 0x0B: "\n", 0x0C: "\n", 0x07: "\t", 0x15: None, 0x14: None})
+    text = re.sub(r"[\x00-\x08\x0e-\x1f]", "", text)
+    return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
+
+
+_RTF_SKIP_DESTINATIONS = {
+    "fonttbl", "colortbl", "stylesheet", "info", "pict", "object", "header", "footer",
+    "headerl", "headerr", "footerl", "footerr", "listtable", "listoverridetable",
+    "themedata", "colorschememapping", "latentstyles", "datastore", "xmlnstbl",
+    "rsidtbl", "generator", "filetbl", "revtbl", "pgdsctbl", "fldinst",
+}
+
+
+def _extract_rtf(raw: bytes) -> str:
+    """Minimal RTF to plain-text converter (handles groups, escapes and unicode)."""
+    src = raw.decode("latin-1", errors="ignore")
+    out: list[str] = []
+    stack: list[tuple[bool, int]] = []
+    skip = False
+    uc = 1
+    pending_skip = 0
+    codepage = "cp1252"
+    i, n = 0, len(src)
+    token = re.compile(r"\\([a-zA-Z]+)(-?\d+)? ?|\\'([0-9a-fA-F]{2})|\\(.)|([{}])|([^\\{}\r\n]+)|[\r\n]+", re.S)
+    while i < n:
+        m = token.match(src, i)
+        if not m:
+            i += 1
+            continue
+        i = m.end()
+        word, arg, hexc, sym, brace, plain = m.groups()
+        if brace == "{":
+            stack.append((skip, uc))
+            continue
+        if brace == "}":
+            if stack:
+                skip, uc = stack.pop()
+            continue
+        if pending_skip and (hexc or plain):
+            if plain:
+                drop = min(pending_skip, len(plain))
+                plain = plain[drop:]
+                pending_skip -= drop
+            else:
+                pending_skip -= 1
+                continue
+        if sym is not None:
+            if sym == "*":
+                skip = True
+            elif not skip:
+                if sym in "\\{}":
+                    out.append(sym)
+                elif sym == "~":
+                    out.append(" ")
+                elif sym == "-":
+                    pass
+                elif sym == "_":
+                    out.append("-")
+            continue
+        if word:
+            if word in _RTF_SKIP_DESTINATIONS:
+                skip = True
+            elif word == "ansicpg" and arg:
+                codepage = f"cp{arg}"
+            elif word == "uc" and arg:
+                uc = int(arg)
+            elif skip:
+                pass
+            elif word == "u" and arg:
+                code = int(arg)
+                out.append(chr(code + 65536 if code < 0 else code))
+                pending_skip = uc
+            elif word in {"par", "line", "row", "sect", "page"}:
+                out.append("\n")
+            elif word in {"tab", "cell"}:
+                out.append("\t")
+            continue
+        if skip:
+            continue
+        if hexc:
+            try:
+                out.append(bytes([int(hexc, 16)]).decode(codepage, errors="replace"))
+            except LookupError:
+                out.append(bytes([int(hexc, 16)]).decode("cp1252", errors="replace"))
+        elif plain:
+            out.append(plain)
+    text = "".join(out)
+    return "\n".join(line.rstrip() for line in text.splitlines() if line.strip())
+
+
+def _extract_ppt(raw: bytes) -> str:
+    """Extract text from a legacy PowerPoint 97-2003 (.ppt) file."""
+    import struct
+
+    import olefile
+
+    if raw[:4] == b"PK\x03\x04":
+        return _extract_pptx(raw)
+    if not olefile.isOleFile(io.BytesIO(raw)):
+        raise ValueError("File is not a PowerPoint document.")
+    with olefile.OleFileIO(io.BytesIO(raw)) as ole:
+        if not ole.exists("PowerPoint Document"):
+            raise ValueError("File is not a PowerPoint document.")
+        stream = ole.openstream("PowerPoint Document").read()
+
+    parts: list[str] = []
+    seen_slide_marker = False
+
+    def walk(start: int, end: int) -> None:
+        nonlocal seen_slide_marker
+        pos = start
+        while pos + 8 <= end:
+            ver_inst, rec_type, rec_len = struct.unpack_from("<HHI", stream, pos)
+            body = pos + 8
+            if body + rec_len > end:
+                break
+            if (ver_inst & 0x000F) == 0x000F:  # container
+                if rec_type in {0x03EE, 0x03F0}:  # Slide / Notes container: new block
+                    parts.append("")
+                walk(body, body + rec_len)
+            elif rec_type == 0x0FA0:  # TextCharsAtom
+                parts.append(stream[body : body + rec_len].decode("utf-16-le", errors="replace"))
+            elif rec_type == 0x0FA8:  # TextBytesAtom
+                parts.append(stream[body : body + rec_len].decode("cp1252", errors="replace"))
+            elif rec_type == 0x0FBA:  # CString (e.g. names); skip
+                pass
+            pos = body + rec_len
+
+    walk(0, len(stream))
+    text = "\n".join(parts).replace("\r", "\n").replace("\x0b", "\n")
+    text = re.sub(r"[\x00-\x08\x0e-\x1f]", "", text)
+    lines: list[str] = []
+    for line in text.splitlines():
+        if line.strip() and (not lines or lines[-1] != line.rstrip()):
+            lines.append(line.rstrip())
+    return "\n".join(lines)
+
+
 def _extract_pptx(raw: bytes) -> str:
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         slide_names = sorted(
@@ -319,11 +513,12 @@ def extract_text_from_file(
         return _trim_text(_extract_odf(data))
     if ext in SIGNED_CONTAINER_EXTENSIONS or "asic" in mime:
         return _trim_text(_extract_signed_container(data))
-    if ext in {".doc", ".ppt"}:
-        raise ValueError(
-            f"Legacy binary format '{ext}' is not directly supported. Please convert to modern format "
-            f"('{ext}x') and upload again."
-        )
+    if ext in {".doc", ".dot"} or mime == "application/msword":
+        return _trim_text(_extract_doc(data))
+    if ext in {".ppt", ".pps", ".pot"} or mime == "application/vnd.ms-powerpoint":
+        return _trim_text(_extract_ppt(data))
+    if ext == ".rtf" or mime in {"application/rtf", "text/rtf"} or data[:5] == b"{\\rtf":
+        return _trim_text(_extract_rtf(data))
 
     if mime.startswith(("image/", "audio/", "video/")):
         raise ValueError(
