@@ -189,6 +189,7 @@ dependencies = [
     { name = "timezonefinder" },
     { name = "tokenizers" },
     { name = "uvicorn", extra = ["standard"] },
+    { name = "websockets" },
     { name = "xlrd" },
 ]
 
@@ -240,6 +241,7 @@ requires-dist = [
     { name = "timezonefinder", specifier = ">=8.3.0" },
     { name = "tokenizers", specifier = ">=0.23.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.52.4" },
+    { name = "websockets", specifier = ">=16.1.1" },
     { name = "xlrd", specifier = ">=2.0.2" },
 ]
 

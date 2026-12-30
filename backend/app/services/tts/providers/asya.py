@@ -1,194 +1,113 @@
+"""Asya TTS on the Eldigen Voice Platform (https://voice.eldigen.com/docs).
+
+Voices are listed over REST; speech is only available over the `/v1/tts` WebSocket.
+"""
+
 from __future__ import annotations
 
-import array
-import base64
 import io
-import struct
+import json
+import time
 import wave
 from typing import Any
+from urllib.parse import quote
 
 import httpx
+from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
+from websockets.sync.client import ClientConnection, connect
 
 from app.services.tts.types import DEFAULT_ASYA_BASE_URL, TtsAudio, TtsError, TtsVoice
 
+# /v1/tts always streams PCM16 little-endian, mono, 16 kHz.
+_SAMPLE_RATE = 16000
+_CHANNELS = 1
+_SAMPLE_WIDTH = 2
+
+_CONNECT_TIMEOUT = 15.0
+_IDLE_TIMEOUT = 60.0
+_TOTAL_TIMEOUT = 180.0
+_MAX_FRAME_BYTES = 16 * 1024 * 1024
+
+_REFERENCE = "message"
+
+_CLOSE_REASONS = {
+    1011: "the voice worker went away, try again",
+    1012: "the voice service is restarting, try again",
+    1013: "no voice worker is free, try again shortly",
+    4001: "missing, invalid or expired API key",
+    4002: "usage limit reached",
+    4003: "the API key lacks the realtime scope",
+    4004: "voice not found for this API key",
+    4008: "the session timed out",
+    4009: "the session was closed by an administrator",
+}
+
 
 def _normalize_token(value: str) -> str:
-    return value.strip().strip("\ufeff")
+    token = value.strip().strip("\ufeff")
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    return token
 
 
-def _asya_voice_items(data: Any) -> list[dict[str, Any]]:
-    if isinstance(data, list):
-        return [item for item in data if isinstance(item, dict)]
-    if not isinstance(data, dict):
-        return []
-    for key in ("voices", "items", "data", "results"):
-        value = data.get(key)
-        if isinstance(value, list):
-            return [item for item in value if isinstance(item, dict)]
-        if isinstance(value, dict):
-            nested = value.get("voices") or value.get("items") or value.get("data")
-            if isinstance(nested, list):
-                return [item for item in nested if isinstance(item, dict)]
-    return []
+def _normalize_base_url(value: str | None) -> str:
+    base = (value or "").strip().rstrip("/") or DEFAULT_ASYA_BASE_URL
+    return base.removesuffix("/v1")
 
 
-def _voice_id(item: dict[str, Any]) -> str:
-    for key in ("uuid", "voice_uuid", "voice_id", "id"):
-        value = item.get(key)
-        if value is not None and str(value).strip():
-            return str(value).strip()
-    return ""
-
-
-def _meta_int(metadata: dict[str, Any], key: str, default: int) -> int:
-    value = metadata.get(key)
+def _error_detail(body: str | bytes | None) -> str:
+    """Message from the platform's `{code, message, request_id}` error body."""
+    text = body.decode("utf-8", "replace") if isinstance(body, bytes) else (body or "")
     try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed > 0 else default
+        data = json.loads(text)
+    except ValueError:
+        return text[:300]
+    if isinstance(data, dict) and data.get("message"):
+        return str(data["message"])
+    return text[:300]
 
 
-def _pcm_to_wav(pcm_bytes: bytes, *, sample_rate: int, channels: int, sampwidth: int) -> bytes:
-    if channels <= 0 or sample_rate <= 0:
-        raise TtsError("Asya audio metadata invalid")
-    if not pcm_bytes:
+def _pcm_to_wav(pcm: bytes) -> bytes:
+    if not pcm:
         raise TtsError("Asya synthesize returned no audio")
-    if len(pcm_bytes) % (sampwidth * channels) != 0:
+    if len(pcm) % (_SAMPLE_WIDTH * _CHANNELS) != 0:
         raise TtsError("Asya PCM payload invalid")
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(sampwidth)
-        wf.setframerate(sample_rate)
-        wf.writeframes(pcm_bytes)
+        wf.setnchannels(_CHANNELS)
+        wf.setsampwidth(_SAMPLE_WIDTH)
+        wf.setframerate(_SAMPLE_RATE)
+        wf.writeframes(pcm)
     return buffer.getvalue()
 
 
-def _float_pcm_to_wav(raw: bytes, *, sample_rate: int, channels: int, sample_width: int) -> bytes:
-    if sample_width == 8:
-        count = len(raw) // 8
-        if count == 0 or len(raw) % 8 != 0:
-            raise TtsError("Asya PCM payload invalid")
-        floats = struct.unpack(f"<{count}d", raw)
-    else:
-        count = len(raw) // 4
-        if count == 0 or len(raw) % 4 != 0:
-            raise TtsError("Asya PCM payload invalid")
-        floats = struct.unpack(f"<{count}f", raw)
-    if count % channels != 0:
-        raise TtsError("Asya PCM payload invalid")
-    samples = array.array("h")
-    for value in floats:
-        clipped = max(-1.0, min(1.0, float(value)))
-        samples.append(int(clipped * 32767.0))
-    return _pcm_to_wav(
-        samples.tobytes(),
-        sample_rate=sample_rate,
-        channels=channels,
-        sampwidth=2,
-    )
-
-
-def _browser_audio_from_asya(raw: bytes, metadata: dict[str, Any]) -> TtsAudio:
-    if raw[:4] == b"RIFF":
-        return TtsAudio(content=raw, content_type="audio/wav")
-
-    fmt = str(metadata.get("audio_format") or "wav32").strip().lower()
-    sample_rate = _meta_int(metadata, "sample_rate", 24000)
-    channels = _meta_int(metadata, "channels", 1)
-
-    if fmt == "mp3":
-        return TtsAudio(content=raw, content_type="audio/mpeg")
-    if fmt == "wav16":
-        wav = _pcm_to_wav(raw, sample_rate=sample_rate, channels=channels, sampwidth=2)
-        return TtsAudio(content=wav, content_type="audio/wav")
-    if fmt == "wav64":
-        wav = _float_pcm_to_wav(
-            raw, sample_rate=sample_rate, channels=channels, sample_width=8
-        )
-        return TtsAudio(content=wav, content_type="audio/wav")
-    # wav32 default — raw float32 PCM from Asya API
-    wav = _float_pcm_to_wav(
-        raw, sample_rate=sample_rate, channels=channels, sample_width=4
-    )
-    return TtsAudio(content=wav, content_type="audio/wav")
-
-
-def _is_auth_failure(response: httpx.Response) -> bool:
-    if response.status_code == 401:
-        return True
-    text = response.text or ""
-    if "Invalid token" in text or "Not authenticated" in text:
-        return True
-    try:
-        data = response.json()
-    except Exception:
-        return False
-    if not isinstance(data, dict):
-        return False
-    err = data.get("error")
-    if isinstance(err, dict) and err.get("code") == 401:
-        return True
-    return data.get("detail") == "Not authenticated"
-
-
-def _asya_api_error(data: dict[str, Any], *, fallback: str) -> TtsError:
-    if data.get("success") is not False:
-        return TtsError(fallback)
-    err = data.get("error")
-    if isinstance(err, dict):
-        message = str(err.get("message") or fallback).strip()
-        code = err.get("code")
-        if code is not None:
-            return TtsError(f"{fallback} ({code}): {message}")
-        return TtsError(f"{fallback}: {message}")
-    return TtsError(fallback)
-
-
-def _asya_audio_from_json(data: dict[str, Any]) -> TtsAudio:
-    if data.get("success") is False:
-        raise _asya_api_error(data, fallback="Asya synthesize failed")
-
-    payload: dict[str, Any] = data
-    nested = data.get("data")
-    if isinstance(nested, dict) and isinstance(nested.get("data"), str):
-        payload = nested
-
-    metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
-    audio_b64 = payload.get("data")
-    if not isinstance(audio_b64, str) or not audio_b64.strip():
-        audio_b64 = (
-            data.get("audio")
-            or data.get("audio_base64")
-            or data.get("audioContent")
-        )
-        metadata = {}
-
-    if not isinstance(audio_b64, str) or not audio_b64.strip():
-        raise TtsError("Asya synthesize returned no audio")
-
-    raw = audio_b64.strip()
-    if "," in raw and raw.startswith("data:"):
-        raw = raw.split(",", 1)[1]
-    try:
-        content = base64.b64decode(raw)
-    except Exception as exc:
-        raise TtsError("Asya audio decode failed") from exc
-    if not content:
-        raise TtsError("Asya synthesize returned no audio")
-    return _browser_audio_from_asya(content, metadata)
-
-
-def _authorization_candidates(api_key: str) -> list[str]:
-    """Match Asya demo: use token as entered; also try Bearer variant."""
-    raw = _normalize_token(api_key)
-    if not raw:
-        return []
-    if raw.lower().startswith("bearer "):
-        bare = raw[7:].strip()
-        return [raw] + ([bare] if bare else [])
-    return [raw, f"Bearer {raw}"]
+def _receive_audio(ws: ClientConnection) -> bytes:
+    """Collect PCM until the `done` frame. A close before it means truncated audio."""
+    deadline = time.monotonic() + _TOTAL_TIMEOUT
+    pcm = bytearray()
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        frame = ws.recv(timeout=min(_IDLE_TIMEOUT, remaining))
+        if isinstance(frame, bytes):
+            pcm += frame
+            continue
+        try:
+            event = json.loads(frame)
+        except ValueError as exc:
+            raise TtsError("Asya synthesize returned unexpected payload") from exc
+        if not isinstance(event, dict):
+            raise TtsError("Asya synthesize returned unexpected payload")
+        if event.get("type") == "done" and event.get("reference") == _REFERENCE:
+            if event.get("error"):
+                raise TtsError(f"Asya synthesize failed: {event['error']}")
+            return bytes(pcm)
+        # Error frames carry `code` and no `type`.
+        if "code" in event and "type" not in event:
+            raise TtsError(
+                f"Asya synthesize failed: {event.get('message') or event['code']}"
+            )
 
 
 class AsyaTtsProvider:
@@ -201,115 +120,102 @@ class AsyaTtsProvider:
         base_url: str | None = None,
         speed: float = 1.0,
     ) -> None:
-        self._api_key = _normalize_token(api_key)
-        self._base_url = (base_url or DEFAULT_ASYA_BASE_URL).rstrip("/")
+        self._headers = {"Authorization": f"Bearer {_normalize_token(api_key)}"}
+        self._base_url = _normalize_base_url(base_url)
         self._speed = max(0.5, min(2.0, float(speed)))
 
-    def _request(
-        self,
-        client: httpx.Client,
-        method: str,
-        path: str,
-        *,
-        json: dict[str, Any] | None = None,
-        error_prefix: str,
-    ) -> httpx.Response:
-        last_detail = error_prefix
-        for auth in _authorization_candidates(self._api_key):
-            headers = {
-                "Authorization": auth,
-                "Accept": "*/*",
-                "Content-Type": "application/json",
-            }
-            try:
-                response = client.request(
-                    method,
-                    f"{self._base_url}{path}",
-                    headers=headers,
-                    json=json,
-                )
-            except httpx.HTTPError as exc:
-                last_detail = f"{error_prefix}: {exc}"
-                continue
-            if response.status_code >= 400:
-                detail = (
-                    f"{error_prefix} ({response.status_code}): "
-                    f"{(response.text or '')[:300]}"
-                )
-                if _is_auth_failure(response):
-                    last_detail = detail
-                    continue
-                raise TtsError(detail)
-            return response
-        raise TtsError(last_detail)
-
-    def list_voices(self) -> list[TtsVoice]:
-        with httpx.Client(timeout=30.0) as client:
-            response = self._request(
-                client, "GET", "/voices", error_prefix="Asya voices failed"
+    def _get(self, path: str, *, error_prefix: str) -> Any:
+        try:
+            with httpx.Client(timeout=30.0) as client:
+                response = client.get(f"{self._base_url}{path}", headers=self._headers)
+        except (httpx.HTTPError, httpx.InvalidURL) as exc:
+            raise TtsError(f"{error_prefix}: {exc}") from exc
+        if response.status_code >= 400:
+            raise TtsError(
+                f"{error_prefix} ({response.status_code}): {_error_detail(response.text)}"
             )
         try:
-            data = response.json()
-        except Exception as exc:
-            raise TtsError("Asya voices returned invalid JSON") from exc
-        items = _asya_voice_items(data)
+            return response.json()
+        except ValueError as exc:
+            raise TtsError(f"{error_prefix}: invalid JSON") from exc
+
+    def list_voices(self) -> list[TtsVoice]:
+        data = self._get("/v1/voices", error_prefix="Asya voices failed")
+        if not isinstance(data, list):
+            raise TtsError("Asya voices returned unexpected payload")
         voices: list[TtsVoice] = []
-        for item in items:
-            voice_id = _voice_id(item)
+        for item in data:
+            # Freshly cloned voices cannot speak until they are ready.
+            if not isinstance(item, dict) or item.get("status") != "ready":
+                continue
+            voice_id = str(item.get("id") or "").strip()
             if not voice_id:
                 continue
-            name = str(
-                item.get("name")
-                or item.get("voice_name")
-                or item.get("display_name")
-                or voice_id
-            ).strip()
-            language = item.get("language") or item.get("lang")
+            name = str(item.get("name") or voice_id).strip()
+            language = str(item.get("language") or "").strip() or None
             voices.append(
                 TtsVoice(
                     id=voice_id,
-                    name=name,
-                    language=str(language) if language else None,
+                    name=f"{name} ({language})" if language else name,
+                    language=language,
                 )
             )
         if not voices:
             raise TtsError("Asya returned no voices for this account")
         return voices
 
+    def _voice_language(self, voice_id: str) -> str | None:
+        voice = self._get(
+            f"/v1/voices/{quote(voice_id, safe='')}", error_prefix="Asya voice failed"
+        )
+        language = voice.get("language") if isinstance(voice, dict) else None
+        return str(language).strip() or None if language else None
+
     def synthesize(self, text: str, voice_id: str) -> TtsAudio:
-        payload: dict[str, Any] = {
-            "text": text,
-            "voice_uuid": voice_id,
-            "audio_format": "wav32",
-            "sample_rate": 24000,
+        start: dict[str, Any] = {
+            "type": "start",
+            "voice_id": voice_id,
             "speed": self._speed,
-            "quality": 32,
         }
-        with httpx.Client(timeout=90.0) as client:
-            response = self._request(
-                client,
-                "POST",
-                "/synthesize",
-                json=payload,
-                error_prefix="Asya synthesize failed",
-            )
+        language = self._voice_language(voice_id)
+        if language:
+            start["languages"] = [language]
 
-        content_type = (response.headers.get("content-type") or "").split(";")[0].strip()
-        if content_type.startswith("audio/"):
-            return TtsAudio(
-                content=response.content,
-                content_type=content_type or "audio/mpeg",
-            )
-
+        # http -> ws, https -> wss
+        url = f"ws{self._base_url.removeprefix('http')}/v1/tts"
         try:
-            data = response.json()
-        except Exception as exc:
-            raise TtsError("Asya synthesize returned unexpected payload") from exc
-        if not isinstance(data, dict):
-            raise TtsError("Asya synthesize returned unexpected payload")
-        return _asya_audio_from_json(data)
+            with connect(
+                url,
+                additional_headers=self._headers,
+                open_timeout=_CONNECT_TIMEOUT,
+                close_timeout=5,
+                max_size=_MAX_FRAME_BYTES,
+            ) as ws:
+                try:
+                    ws.send(json.dumps(start))
+                    ws.send(
+                        json.dumps({"type": "text", "text": text, "reference": _REFERENCE})
+                    )
+                    ws.send(json.dumps({"type": "end"}))
+                except ConnectionClosed:
+                    pass  # Rejected early; the reason is still waiting to be received.
+                pcm = _receive_audio(ws)
+        except InvalidStatus as exc:
+            raise TtsError(
+                f"Asya synthesize failed ({exc.response.status_code}): "
+                f"{_error_detail(exc.response.body)}"
+            ) from exc
+        except ConnectionClosed as exc:
+            code = exc.rcvd.code if exc.rcvd else None
+            reason = _CLOSE_REASONS.get(code or 0) or "the connection closed early"
+            raise TtsError(f"Asya synthesize failed: {reason}") from exc
+        except TimeoutError as exc:
+            raise TtsError("Asya synthesize timed out") from exc
+        except (WebSocketException, OSError) as exc:
+            raise TtsError(f"Asya synthesize failed: {exc}") from exc
+        return TtsAudio(content=_pcm_to_wav(pcm), content_type="audio/wav")
 
 
 def verify_asya_credentials(*, api_key: str, base_url: str | None = None) -> None:
-    """Raises TtsError when the token cannot call Asya."""
+    """Raises TtsError when the API key cannot call Asya."""
     AsyaTtsProvider(api_key=api_key, base_url=base_url).list_voices()

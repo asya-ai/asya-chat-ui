@@ -132,7 +132,7 @@ export const InstanceProvidersPage = () => {
         provider: settings.provider || "asya",
         is_enabled: settings.is_enabled,
         api_key: "",
-        base_url: settings.base_url ?? (settings.provider === "asya" ? "https://ttsapi.asya.ai" : ""),
+        base_url: settings.base_url ?? (settings.provider === "asya" ? "https://voice.eldigen.com" : ""),
         region: settings.region ?? "",
         voice_id: settings.voice_id ?? "",
         voice_label: settings.voice_label ?? "",
@@ -550,7 +550,7 @@ export const InstanceProvidersPage = () => {
                             voice_label: "",
                             base_url:
                               value === "asya"
-                                ? ttsDraft.base_url || "https://ttsapi.asya.ai"
+                                ? ttsDraft.base_url || "https://voice.eldigen.com"
                                 : value === "browser"
                                   ? ""
                                   : ttsDraft.base_url,

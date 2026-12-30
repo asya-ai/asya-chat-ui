@@ -46,6 +46,7 @@ dependencies = [
     "ms-graph-mcp>=0.3.0",
     "pyyaml>=6",
     "olefile>=0.47",
+    "websockets>=16.1.1",
 ]
 
 [dependency-groups]

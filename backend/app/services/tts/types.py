@@ -6,7 +6,7 @@ from typing import Protocol
 
 TTS_PROVIDERS = ("asya", "openai", "google", "elevenlabs", "azure", "browser")
 CLOUD_TTS_PROVIDERS = ("asya", "openai", "google", "elevenlabs", "azure")
-DEFAULT_ASYA_BASE_URL = "https://ttsapi.asya.ai"
+DEFAULT_ASYA_BASE_URL = "https://voice.eldigen.com"
 MAX_SYNTHESIZE_CHARS = 4000
 
 
