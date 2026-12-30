@@ -150,6 +150,14 @@ const mockAuthenticatedApi = async (
       ]
     } else if (url.pathname.endsWith("/chats") && route.request().method() === "GET") {
       body = chats
+    } else if (url.pathname.endsWith("/cowork/active")) {
+      body = null
+    } else if (url.pathname.endsWith("/usage/limits")) {
+      body = {
+        month: "2026-07",
+        user: { used_usd: 0, limit_usd: null, near_limit: false, at_limit: false },
+        org: null,
+      }
     } else if (url.pathname.endsWith("/uploads")) {
       body = {
         id: "upload-1",
@@ -171,6 +179,98 @@ const mockAuthenticatedApi = async (
       contentType: "application/json",
       body: JSON.stringify(body),
     })
+  })
+}
+
+const copiedMarkdown = [
+  "## Launch review",
+  "The **largest** risk is [activation](https://example.com/a).",
+  "1. First item\n2. Second item\n3. Third item",
+  "```python\ndef f():\n    return 1\n```",
+  "| Name | Qty |\n| --- | --- |\n| Apple | 3 |",
+  "$$x^2$$",
+  "Closing words.",
+].join("\n\n")
+
+for (const theme of themes) {
+  test(`copied text keeps structure but not theme styling · ${theme}`, async ({
+    page,
+    context,
+  }, testInfo) => {
+    test.skip(testInfo.project.name !== "desktop", "Keyboard copy is desktop-only")
+    await context.grantPermissions(["clipboard-read", "clipboard-write"])
+    await applyTheme(page, theme)
+    await mockAuthenticatedApi(page, {
+      chats: populatedChats,
+      messagesByChat: {
+        "chat-1": [
+          {
+            id: "message-user-1",
+            role: "user",
+            content: "Line one\nLine two",
+            created_at: "2026-07-28T18:29:00.000Z",
+          },
+          {
+            id: "message-assistant-1",
+            role: "assistant",
+            content: copiedMarkdown,
+            created_at: "2026-07-28T18:30:00.000Z",
+            model_id: "model-1",
+            generation_status: "completed",
+          },
+        ],
+      },
+    })
+    await page.goto("/chat/chat-1")
+    await expect(page.getByText("Closing words.")).toBeVisible({ timeout: 20_000 })
+    // Syntax highlighting is applied on idle and swaps the code block's markup.
+    await expect(page.locator(".chat-markdown code span").first()).toBeVisible()
+
+    const copy = async (startSelector: string, endSelector = startSelector) => {
+      await page.evaluate(
+        ([start, end]) => {
+          const range = document.createRange()
+          range.setStart(document.querySelector(start)!, 0)
+          const last = [...document.querySelectorAll(end)].at(-1)!
+          range.setEnd(last, last.childNodes.length)
+          const selection = window.getSelection()!
+          selection.removeAllRanges()
+          selection.addRange(range)
+        },
+        [startSelector, endSelector]
+      )
+      await page.keyboard.press("ControlOrMeta+c")
+      return page.evaluate(async () => {
+        const [item] = await navigator.clipboard.read()
+        const html = await (await item.getType("text/html")).text()
+        const text = await (await item.getType("text/plain")).text()
+        const body = new DOMParser().parseFromString(html, "text/html").body
+        return { html: body.innerHTML, text }
+      })
+    }
+
+    const all = await copy(".chat-markdown h2", ".chat-markdown p")
+    expect(all.html).not.toMatch(/style=|class=|color|background|<button|<span/)
+    expect(all.html).toContain("<h2>Launch review</h2>")
+    expect(all.html).toContain("<strong>largest</strong>")
+    expect(all.html).toContain('<a href="https://example.com/a">activation</a>')
+    expect(all.html).toMatch(/<ol>\s*<li>First item<\/li>/)
+    expect(all.html).toContain("<pre><code>def f():\n    return 1</code></pre>")
+    expect(all.html).toMatch(/<table>.*<td>Apple<\/td>/s)
+    expect(all.html).toContain("x^2")
+    expect(all.html).not.toContain("Copy")
+    expect(all.text).toContain("Closing words.")
+
+    expect((await copy(".chat-markdown h2")).html).toBe("<h2>Launch review</h2>")
+    expect((await copy(".chat-markdown li:nth-child(2)", ".chat-markdown li")).html).toMatch(
+      /^<ol start="2">\s*<li>Second item<\/li>\s*<li>Third item<\/li>\s*<\/ol>$/
+    )
+    expect((await copy(".chat-markdown code")).html).toBe(
+      "<pre><code>def f():\n    return 1</code></pre>"
+    )
+    expect(
+      (await copy('[data-message-id="message-user-1"]')).html
+    ).toMatch(/Line one<br>\s*Line two/)
   })
 }
 
